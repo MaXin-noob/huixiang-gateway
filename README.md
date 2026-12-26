@@ -1,39 +1,154 @@
+<div align="center">
+
 # 回响 Gateway
 
-「回响」网页版的网关：Kotlin + Ktor 实现的 WebSocket / HTTP 服务，向下通过 tsproto（TeamSpeak 协议栈，UDP）连接 TeamSpeak 服务器。
+**浏览器即客户端，打开网页就能连 TeamSpeak。**
 
-本仓库从 [huixiang-web](https://github.com/MaXin-noob/huixiang-web) 拆分而来，只包含网关与协议栈相关代码；前端页面仓库在 huixiang-web。
+[![GitHub](https://img.shields.io/badge/GitHub-huixiang--gateway-181717?logo=github&logoColor=white)](https://github.com/MaXin-noob/huixiang-gateway)
+[![Kotlin](https://img.shields.io/badge/Kotlin-JVM%2017-7F52FF?logo=kotlin&logoColor=white)](https://kotlinlang.org/)
+[![Ktor](https://img.shields.io/badge/Ktor-3.2.0-087CFA?logo=ktor&logoColor=white)](https://ktor.io/)
+[![License](https://img.shields.io/badge/License-MIT%20%2F%20GPL--3.0-blue.svg)](LICENSE)
 
-## 目录
+</div>
 
-- `gateway/` — 网关服务（Ktor / Netty，入口 `web.GatewayKt`）
-- `tsproto/` — TeamSpeak 协议栈
-- `gradle/`、`gradlew`、`gradlew.bat` — Gradle Wrapper
-- `Dockerfile` — 网关独立容器镜像
-- `deploy/` — 部署文档与配置
+「回响」网页版的服务端 / 网关组件。它把 TeamSpeak 的 UDP 协议封装成 WebSocket 与 HTTP 接口，让浏览器用户**不用下载、安装和配置官方 TeamSpeak 客户端**，打开网页就能连接 TeamSpeak 服务器：进入频道、语音通话、文字聊天、管理频道和文件。
 
-## 构建
+一句话：**Gateway 负责和 TeamSpeak 说话，浏览器负责把说话的人接进来。**
 
-```bash
-export JAVA_HOME=/d/dev-env/huixiang/java/jdk-21.0.2
-bash ./gradlew -p gateway build --console=plain
-bash ./gradlew -p gateway installDist --console=plain
+> 本项目是非官方开源实现，与 TeamSpeak Systems GmbH 没有隶属或背书关系。TeamSpeak 是其权利人的商标。
+
+## ✨ 为什么是回响 Gateway
+
+| | 传统方式 | 回响 Web |
+| --- | --- | --- |
+| 上手 | 下载并安装对应平台的官方客户端 | 打开浏览器网页 |
+| 连接 | 启动客户端后填写服务器地址 | 填写服务器地址或打开邀请链接即可进入 |
+| 跨端 | 每个平台分别安装 | 页面统一，浏览器直接使用 |
+| 更新 | 客户端与服务器两端分别升级 | Web 页面更新后立即生效 |
+| 语音链路 | 客户端直接连接 TeamSpeak | 网关代持 UDP 连接，浏览器通过网页语音通信 |
+
+> 回响的前端页面、网关和桌面壳可以独立部署与演进；本仓库只包含**网关与协议栈**。
+
+## 🚀 核心能力
+
+### 🎙️ 语音与在线状态
+- 浏览器端 Opus 语音通话，网关代持与 TeamSpeak 服务器的 UDP 音频与信令连接。
+- 频道树、成员列表、说话状态等以状态快照推送；支持进入 / 切换频道、频道密码与静音状态同步。
+- 麦克风 / 扬声器音量、说话方式由网页端控制；音频帧直通，不在网关转码。
+
+### 🧩 频道与成员管理
+- 频道创建、编辑、删除、排序与父子层级调整；支持头像、类型、人数上限、密码等设置。
+- 成员昵称修改、踢出频道、踢出服务器与封禁；权限统一由 TeamSpeak 服务器判定。
+
+### 💬 文字聊天与账号
+- 频道文字聊天与频道聊天历史；支持 myTeamSpeak 登录、云书签、好友与账号头像。
+- 在线好友可通过服务器私聊；离线好友支持云端聊天（Matrix）；游客与登录态分离。
+
+### 📁 频道文件
+- 浏览、下载、上传、新建文件夹、改名、删除；文件保存在 TeamSpeak 服务器，官方客户端、安卓端与网页端看到同一批文件。
+- 文件字节通过 HTTP 传输，WebSocket 只承载控制与信令，便于显示进度与取消操作。
+
+### 🖥️ 屏幕共享与网页直播
+- 屏幕共享信令、WebRTC 点对点观看与开播。
+- 可选 LiveKit 网页直播：主播只上行一路，由 SFU 分发给同频道观众；支持多人同时开播、按人选择观看。
+- 摄像头共享入口当前不提供。
+
+### 🖼️ 服务器封面缓存
+- 服务器封面的共享缓存：内存命中快速返回，磁盘持久化让网关重启后仍可复用已缓存封面。
+- 对外保持原有封面 URL、ETag 与浏览器缓存语义；下载失败不写入缓存。
+
+### 🛡️ 连接安全
+- 网关默认拒绝解析到内网或回环地址的 TeamSpeak 目标，避免成为开放代理；只有经过明确配置的目标才可放行。
+- 文件、头像与封面等媒体接口按能力拆分，不暴露网关内部文件系统。
+
+## 🏗️ 架构
+
+```text
+浏览器（回响 Web 前端）
+   │  WebSocket：频道树 / 成员状态 / 语音帧 / 实时信令
+   │  HTTP：文件、头像、服务器封面
+   ▼
+回响 Gateway（Ktor + Netty）
+   ├─ WebSocket / HTTP 网关与会话管理
+   ├─ 账号、聊天、文件、缓存、媒体信令等能力
+   └─ tsproto：纯 Kotlin TeamSpeak 协议栈（UDP）
+   │
+   ▼
+TeamSpeak 服务器
+
+浏览器 ──WebRTC──► LiveKit（可选，网页直播）
 ```
 
-## 容器
+- **纯 Kotlin 协议栈**：`tsproto/` 不依赖 Android，JVM 网关与 Android 客户端可复用同一套 TeamSpeak 协议实现。
+- **浏览器零安装**：用户只需要浏览器，不需要下载或运行官方 TeamSpeak 客户端。
+- **网关独立部署**：前端页面单独托管，Gateway 是独立容器 / 服务，通过 WebSocket 与 HTTP 和页面通信。
 
+## 🛠️ 技术栈
+
+| 层面 | 使用 |
+| --- | --- |
+| 语言 / 运行时 | Kotlin，JVM 17 目标 |
+| HTTP / WebSocket | Ktor 3.2.0 + Netty |
+| TeamSpeak 协议 | `tsproto`（纯 Kotlin，UDP，移植自 PocketTS） |
+| 媒体 / 语音 | 浏览器端 Opus 编解码、WebRTC；可选 LiveKit |
+| 测试与日志 | `kotlin.test` + JUnit Platform；Logback |
+| 构建与镜像 | Gradle Wrapper；JDK 构建、JRE 运行的多阶段 `Dockerfile` |
+
+## ⚡ 快速开始
+
+### 环境要求
+- JDK 17 或更高版本，并确保系统能找到 `java` 命令。
+- 如果要构建容器镜像，需要 Docker。
+
+### 本地构建
+```bash
+# 编译网关与协议栈
+bash ./gradlew -p gateway build --console=plain
+
+# 生成可运行的安装分发包
+bash ./gradlew -p gateway installDist --console=plain
+
+# 运行测试
+bash ./gradlew -p gateway test --console=plain
+```
+
+Windows 环境可将 `bash ./gradlew` 换成 `gradlew.bat`。
+
+### 容器镜像
 ```bash
 docker build -t huixiang-gateway .
-docker run -d --restart=always   -p 127.0.0.1:8080:8080   -e ACCESS_TOKEN=你的访问口令   -e ALLOWED_ORIGINS=https://ts.xinmouren.cn   -v "$PWD/chat-history:/app/chat-history"   --name huixiang-gateway huixiang-gateway
 ```
 
-常用环境变量（详见原 huixiang-web README 与 deploy/DEPLOY.md）：
+容器部署、运行参数与配置方式请参考 [deploy/DEPLOY.md](deploy/DEPLOY.md)；本文不展开具体部署配置。
 
-| 变量 | 默认 | 说明 |
-|---|---|---|
-| `PORT` | `8080` | 监听端口 |
-| `HOST` | `127.0.0.1` | 监听地址（镜像内为 `0.0.0.0`） |
-| `ACCESS_TOKEN` | 空 | 共享访问口令，公开部署务必设置 |
-| `ALLOWED_ORIGINS` | 空 | 允许的页面来源，如 https://ts.xinmouren.cn |
-| `CHAT_HISTORY_DIR` | `chat-history` | 频道聊天历史落盘目录 |
-| `LIVEKIT_URL` / `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` | 空 | 需要网页直播（LiveKit）时配置 |
+## 📂 项目结构
+
+```text
+.
+├─ gateway/          # 网关服务：路由、会话、文件 / 聊天 / 账号 / 媒体能力
+│  ├─ src/main/kotlin/web/   # 入口 web.GatewayKt
+│  └─ test/                  # 网关测试与联调脚本
+├─ tsproto/          # 纯 Kotlin TeamSpeak 协议栈（UDP）
+├─ deploy/           # 部署文档与配置（见 DEPLOY.md）
+├─ Dockerfile        # 网关独立容器镜像
+├─ gradle/           # Gradle Wrapper
+├─ CHANGELOG.md      # 变更记录
+├─ LICENSE           # MIT 许可
+└─ README.md
+```
+
+## 🔗 相关仓库
+
+| 仓库 | 说明 |
+| --- | --- |
+| [huixiang-gateway](https://github.com/MaXin-noob/huixiang-gateway) | 本仓库：服务端网关与 TeamSpeak 协议栈 |
+| [huixiang-web](https://github.com/MaXin-noob/huixiang-web) | Web 前端：浏览器里的「回响」界面 |
+| [huixiang](https://github.com/youareanimal/huixiang) | Android 客户端 |
+
+同系列还提供 Windows 桌面端（`huixiang-win`，Tauri 2 薄壳加载同一 Web 页面）；它不是本仓库的一部分。
+
+## 📄 许可与致谢
+
+- 本仓库除 `tsproto/` 外的自有代码采用 **MIT License**，见 [LICENSE](LICENSE)。
+- `tsproto/` 移植自开源项目 [PocketTS](https://github.com/korppujauho/pocketts)（作者 KorppuJauho），按 **GPL-3.0** 发布，见 [tsproto/LICENSE](tsproto/LICENSE) 与 [tsproto/NOTICE.md](tsproto/NOTICE.md)。
+- 感谢 PocketTS 作者与所有贡献者。

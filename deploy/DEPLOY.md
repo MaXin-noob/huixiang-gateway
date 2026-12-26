@@ -517,6 +517,9 @@ sudo systemctl restart huixiang
 | `WEB_DIST` | `client/dist` | 前端产物目录。生产环境用绝对路径 |
 | `ACCESS_TOKEN` | 空 | 共享访问口令。**不设等于把服务器当免费代理** |
 | `ALLOWED_ORIGINS` | 空 | 允许的页面来源，逗号分隔。留空只接受同源 |
+| `ALLOWED_INTERNAL_HOSTS` | 空 | 允许精确解析到内网/回环地址的 TeamSpeak 服务器域名，逗号分隔、大小写不敏感。仅精确命中的主机跳过 `isInternal` 的 SSRF 内网拒绝；用于网关与本机/内网 TeamSpeak 同机部署、目标被 `isInternal` 拦截的场景。只填明确的服务器域名，不要通配或通用网段 |
+| `CHAT_HISTORY_DIR` | `chat-history` | 频道聊天历史目录；容器内通常设为 `/data/chat-history` |
+| `BANNER_CACHE_DIR` | 空（取 `CHAT_HISTORY_DIR` 同级的 `banner-cache`） | 服务器 ts3image 横幅（banner）的网关磁盘缓存目录。容器内 `CHAT_HISTORY_DIR=/data/chat-history` 时默认 `/data/banner-cache`，位于 `/opt/huixiang/data` 挂载到 `/data` 的卷内，重启保留；不存在自动创建，最多 64 条 / 256MB，写临时文件后原子改名，读写失败只记警告 |
 | `ACCOUNT_REMEMBER_DAYS` | `30` | myTeamSpeak 登录在浏览器里保留多少天（HttpOnly cookie，会话本身在网关内存）。设 `0` 关闭「记住登录」，每次刷新都要重新登录 |
 | `LOG_LEVEL` | `INFO` | 改成 `DEBUG` 会打印每条服务器命令，排障用，平时别开 |
 | `LIVEKIT_URL` | 空 | 浏览器连 LiveKit 的地址（如 `wss://example.com`，客户端会自动拼 `/rtc`）。留空则「网页直播」选项不可用 |
@@ -525,6 +528,8 @@ sudo systemctl restart huixiang
 | `LIVEKIT_API_SECRET` | 空 | LiveKit 的 API Secret |
 
 > **网页直播（LiveKit）是可选的独立服务**：它不随网关进程启动，需要单独跑 LiveKit 并做 `/rtc` 反向代理。仓库里 `deploy/docker-compose.sfu.yml` 是一份可直接参考的 Compose（LiveKit + 网关 + 可选 Caddy）。用现有 systemd 部署时，按 [第 8.1 节](#81-可选启用网页直播livekit) 单独加 LiveKit；至少要把 `LIVEKIT_URL`、`LIVEKIT_API_KEY`、`LIVEKIT_API_SECRET` 写进 `/etc/huixiang/env`，并让 Nginx 把 `/rtc` 转发到 LiveKit 的 7880。
+
+> **服务器封面（banner）磁盘缓存**：内存缓存最多 32 条 / 64MB，磁盘缓存最多 64 条 / 256MB（按最后访问/修改时间淘汰最旧条目）。下载成功后先写同目录临时文件，再原子改名到 `<32位hex key>.banner`；读/写失败只记警告，不影响内存缓存与主流程。不缓存 https 封面和下载失败/文件缺失的结果；`/server-banner/{key}` URL、ETag、`?v=` 与浏览器 1 小时缓存保持不变，key 仍是封面地址 SHA-256 前 32 位小写十六进制并在磁盘读写前严格校验。默认目录见 `BANNER_CACHE_DIR` 行；显式设置 `BANNER_CACHE_DIR` 可覆盖。
 
 ---
 
@@ -543,10 +548,14 @@ sudo docker run -d --name huixiang \
   -e HOST=0.0.0.0 \
   -e ACCESS_TOKEN="$ACCESS_TOKEN" \
   -e ALLOWED_ORIGINS="https://$DOMAIN" \
+  -e ALLOWED_INTERNAL_HOSTS=ts6.xinmouren.cn \
+  --add-host=ts6.xinmouren.cn:host-gateway \
   huixiang-web
 ```
 
 容器内必须 `HOST=0.0.0.0`（否则端口映射不进去），但 `-p` 绑在 `127.0.0.1` 上，外面照样只能经 Nginx。
+
+> 上面的 `--add-host=ts6.xinmouren.cn:host-gateway -e ALLOWED_INTERNAL_HOSTS=ts6.xinmouren.cn` 用于网关与本机/内网 TeamSpeak 同机部署、目标被 `isInternal` 拦截的场景。`ALLOWED_INTERNAL_HOSTS` 仅做规范化后的精确匹配，`Limits.HOST` 的主机名格式校验、端口范围校验和其它 SSRF 规则仍生效，其它内网/回环地址继续拒绝；只填明确的服务器域名，不要填通配符或通用网段。不需要连本机 TeamSpeak 时删掉这两行。
 
 Nginx 部分和第 8 节完全一样。
 
