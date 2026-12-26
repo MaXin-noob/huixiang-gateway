@@ -132,7 +132,20 @@ object Limits {
  * Neither is a login. Anyone who has the token may use the gateway as themselves; if it needs to be per-person,
  * that is an account system, not a token.
  */
-class Access(val origins: Set<String>, val token: String?) {
+class Access(
+    val origins: Set<String>,
+    val token: String?,
+    allowedInternalHosts: Set<String> = emptySet(),
+) {
+
+    /**
+     * 默认把解析到内网/回环的 TeamSpeak 主机当成 SSRF 拒绝；这里只保存显式放行的确切主机名。
+     * 配置和入参都做首尾去空白、转小写；不做任何通配或后缀匹配。
+     */
+    val allowedInternalHosts: Set<String> = allowedInternalHosts
+        .map(::normalizeInternalHost)
+        .filter { it.isNotEmpty() }
+        .toSet()
 
     /** Same-origin requests and non-browser clients (no `Origin` at all) reach the token check instead. */
     fun originAllowed(call: ApplicationCall): Boolean {
@@ -146,6 +159,10 @@ class Access(val origins: Set<String>, val token: String?) {
         }
     }
 
+    /** SSRF 白名单：只有规范化后精确命中的主机才跳过 isInternal 的内网拒绝。 */
+    fun allowsInternalHost(host: String): Boolean =
+        normalizeInternalHost(host) in allowedInternalHosts
+
     /** Constant-time, so a wrong guess costs the same as a right one right up to the last byte. */
     fun tokenMatches(given: String?): Boolean {
         val want = token ?: return true
@@ -158,9 +175,15 @@ class Access(val origins: Set<String>, val token: String?) {
             origins = (System.getenv("ALLOWED_ORIGINS") ?: "")
                 .split(',').map { it.trim().trimEnd('/') }.filter { it.isNotEmpty() }.toSet(),
             token = System.getenv("ACCESS_TOKEN")?.takeIf { it.isNotBlank() },
+            allowedInternalHosts = parseAllowedInternalHosts(System.getenv("ALLOWED_INTERNAL_HOSTS")),
         )
+
+        internal fun parseAllowedInternalHosts(raw: String?): Set<String> =
+            raw.orEmpty().split(',').map(::normalizeInternalHost).filter { it.isNotEmpty() }.toSet()
     }
 }
+
+private fun normalizeInternalHost(host: String): String = host.trim().lowercase()
 
 private val log = LoggerFactory.getLogger("web-gateway")
 private val openTotal = AtomicInteger(0)
@@ -222,6 +245,10 @@ fun main() {
     }
     if (access.origins.isEmpty()) log.warn("ALLOWED_ORIGINS is not set: only same-origin pages are accepted")
     else log.info("Origins accepted: ${access.origins.joinToString(", ")}")
+    if (access.allowedInternalHosts.isNotEmpty()) {
+        log.info("Internal hosts allowed explicitly: ${access.allowedInternalHosts.sorted().joinToString(", ")}")
+    }
+    log.info("Banner disk cache: ${BannerDiskCache.cacheDir()}")
     // 频道聊天历史：要跨重启，所以落盘。默认在工作目录下的 chat-history，可用 CHAT_HISTORY_DIR 挪走。
     val history = ChannelHistory(File(System.getenv("CHAT_HISTORY_DIR")?.takeIf { it.isNotBlank() } ?: "chat-history")) {
         log.info("chat history: $it")
@@ -342,11 +369,15 @@ fun Application.gateway(dist: File, access: Access, history: ChannelHistory) {
         /**
          * A server's ts3image banner, addressed by the stable hash of its gfx url (see WebSession.bannerCacheKey).
          * Same banner = same address across tabs and refreshes, so the browser and proxies can keep it; the bytes
-         * live in a shared gateway cache instead of each session downloading its own copy.
+         * live in a shared gateway cache (memory + disk) instead of each session downloading its own copy.
          */
         get("/server-banner/{key}") {
             val key = call.parameters["key"].orEmpty()
-            val data = if (key.length in 16..64) WebSession.cachedBanner(key) else null
+            val data = if (WebSession.isValidBannerKey(key)) {
+                withContext(Dispatchers.IO) { WebSession.cachedBanner(key) }
+            } else {
+                null
+            }
             if (data == null) {
                 call.respond(HttpStatusCode.NotFound, "no banner")
             } else {
@@ -722,7 +753,7 @@ fun Application.gateway(dist: File, access: Access, history: ChannelHistory) {
                 session.resumeRemembered()
                 for (frame in incoming) {
                     when (frame) {
-                        is Frame.Text -> onText(session, frame.readText(), ip)
+                        is Frame.Text -> onText(session, frame.readText(), ip, access)
                         is Frame.Binary -> onBinary(session, frame.readBytes())
                         else -> {}
                     }
@@ -850,7 +881,7 @@ private fun release(ip: String) {
 }
 
 /** Text frames: what the tab wants. Anything unknown is ignored, so an older tab keeps working. */
-private fun onText(session: WebSession, text: String, ip: String) {
+private fun onText(session: WebSession, text: String, ip: String, access: Access) {
     val m = try {
         Json.parse(text) as? Map<*, *> ?: return
     } catch (e: Exception) {
@@ -861,7 +892,7 @@ private fun onText(session: WebSession, text: String, ip: String) {
         "connect" -> {
             val host = (m["host"] as? String)?.trim().orEmpty()
             val port = (m["port"] as? Number)?.toInt() ?: 9987
-            if (!Limits.HOST.matches(host) || port !in 1..65535 || isInternal(host)) {
+            if (connectTargetRejected(host, port, access)) {
                 session.reject("这个服务器地址不被允许")
                 return
             }
@@ -1052,12 +1083,34 @@ private fun onBinary(session: WebSession, bytes: ByteArray) {
 /**
  * A gateway that connects anywhere is an open proxy: it would let a stranger on the internet have this machine
  * reach addresses it can reach and the stranger cannot. Loopback and private ranges are refused for that reason.
+ * Exact hostnames in `ALLOWED_INTERNAL_HOSTS` are allowed to resolve internally; see [isInternalHostBlocked].
  */
-private fun isInternal(host: String): Boolean = try {
-    val addr = InetAddress.getByName(host.trim('[', ']'))
+internal fun isInternal(
+    host: String,
+    resolve: (String) -> InetAddress = { InetAddress.getByName(it) },
+): Boolean = try {
+    val addr = resolve(host.trim('[', ']'))
     addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress || addr.isAnyLocalAddress ||
         addr.isMulticastAddress
 } catch (e: Exception) {
     // A name that does not resolve is not a proxy risk; the connection will say so to the person trying.
     false
 }
+
+/**
+ * 只有 `ALLOWED_INTERNAL_HOSTS` 里精确列出的主机才跳过内网拒绝；其余主机仍走 [isInternal] 的 SSRF 规则。
+ * 白名单不作用于其它地址，也不做通配/后缀匹配。
+ */
+internal fun isInternalHostBlocked(
+    host: String,
+    access: Access,
+    resolve: (String) -> InetAddress = { InetAddress.getByName(it) },
+): Boolean = !access.allowsInternalHost(host) && isInternal(host, resolve)
+
+/** connect 的完整拒绝条件：保留主机名校验和端口范围校验，只有内网判定部分接受精确白名单。 */
+internal fun connectTargetRejected(
+    host: String,
+    port: Int,
+    access: Access,
+    resolve: (String) -> InetAddress = { InetAddress.getByName(it) },
+): Boolean = !Limits.HOST.matches(host) || port !in 1..65535 || isInternalHostBlocked(host, access, resolve)
