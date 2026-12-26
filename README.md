@@ -39,6 +39,7 @@
 ### 🧩 频道与成员管理
 - 频道创建、编辑、删除、排序与父子层级调整；支持头像、类型、人数上限、密码等设置。
 - 成员昵称修改、踢出频道、踢出服务器与封禁；权限统一由 TeamSpeak 服务器判定。
+- 服务器设置只提供 **服务器封面（banner）** 与 **服务器密码** 两项；其他服务器属性不在网页端开放。
 
 ### 💬 文字聊天与账号
 - 频道文字聊天与频道聊天历史；支持 myTeamSpeak 登录、云书签、好友与账号头像。
@@ -57,6 +58,19 @@
 - 服务器封面的共享缓存：内存命中快速返回，磁盘持久化让网关重启后仍可复用已缓存封面。
 - 对外保持原有封面 URL、ETag 与浏览器缓存语义；下载失败不写入缓存。
 
+### 🔐 服务器封面与密码设置
+
+服务器设置当前只提供两项，权限与参数能否生效由 TeamSpeak 服务器判定：
+
+| 接口 | 请求 | 说明 |
+| --- | --- | --- |
+| `POST /server/banner` | 原始图片字节，`Content-Type: image/png` 等 | 接受 PNG / JPEG / WebP / GIF，大小不超过 5MB；按当前 banner 配置上传新文件，再用 `serveredit` 把 `virtualserver_hostbanner_gfx_url` 指向新封面。 |
+| `POST /server/password` | JSON `{"password":"..."}` | 设置服务器密码，空字符串清除密码；密码不会写入网关日志或回显。 |
+
+- 两个接口都必须携带文件会话令牌 `X-File-Token`，并通过 `ALLOWED_ORIGINS` 的 `Origin` 校验；前端单独部署到 `https://ts.xinmouren.cn` 时，生产环境应把 `ALLOWED_ORIGINS` 设为该地址（多个来源用逗号分隔）。
+- 成功返回 `{"ok":true}`，失败返回可读的 JSON 错误；TeamSpeak 权限不足会转换成中文提示（如“没有权限修改服务器设置”），不会让当前 WebSocket 会话断开。
+- WebSocket 状态快照的 `serverInfo` 只新增 `passwordRequired` 布尔值（读不到时为 `null`），不返回实际密码。
+
 ### 🛡️ 连接安全
 - 网关默认拒绝解析到内网或回环地址的 TeamSpeak 目标，避免成为开放代理；只有经过明确配置的目标才可放行。
 - 文件、头像与封面等媒体接口按能力拆分，不暴露网关内部文件系统。
@@ -66,7 +80,7 @@
 ```text
 浏览器（回响 Web 前端）
    │  WebSocket：频道树 / 成员状态 / 语音帧 / 实时信令
-   │  HTTP：文件、头像、服务器封面
+   │  HTTP：文件、头像、服务器封面与设置
    ▼
 回响 Gateway（Ktor + Netty）
    ├─ WebSocket / HTTP 网关与会话管理
