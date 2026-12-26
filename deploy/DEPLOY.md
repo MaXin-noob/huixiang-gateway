@@ -531,6 +531,8 @@ sudo systemctl restart huixiang
 
 > **服务器封面（banner）磁盘缓存**：内存缓存最多 32 条 / 64MB，磁盘缓存最多 64 条 / 256MB（按最后访问/修改时间淘汰最旧条目）。下载成功后先写同目录临时文件，再原子改名到 `<32位hex key>.banner`；读/写失败只记警告，不影响内存缓存与主流程。不缓存 https 封面和下载失败/文件缺失的结果；`/server-banner/{key}` URL、ETag、`?v=` 与浏览器 1 小时缓存保持不变，key 仍是封面地址 SHA-256 前 32 位小写十六进制并在磁盘读写前严格校验。默认目录见 `BANNER_CACHE_DIR` 行；显式设置 `BANNER_CACHE_DIR` 可覆盖。
 
+> **服务器设置接口（仅封面与密码）**：`POST /server/banner` 接收 PNG / JPEG / WebP / GIF 原始图片字节（≤5MB），上传到当前 `virtualserver_hostbanner_gfx_url` 指向的频道文件区并更新 serveredit 设置；`POST /server/password` 接收 `{"password":"..."}`，空字符串清除密码。两者必须带 `X-File-Token` 文件会话令牌并校验 `Origin`；前端部署在 `https://ts.xinmouren.cn` 时，`ALLOWED_ORIGINS` 应包含该地址。密码不会写入日志或响应；无权限等 TeamSpeak 错误会返回可读中文 JSON，不影响 WebSocket 连接。`serverInfo` 只新增 `passwordRequired` 布尔值（无法读取时为 `null`）。
+
 ---
 
 ## 附录 C：Docker 方式（可选）

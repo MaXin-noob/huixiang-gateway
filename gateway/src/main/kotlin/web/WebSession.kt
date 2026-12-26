@@ -191,6 +191,11 @@ class WebSession(
 
     private class OpState(val label: String, var remaining: Int, var failed: Boolean = false)
 
+    /** 服务器设置命令（serveredit）的应答跟踪；与频道管理、文件传输的 return_code 分开。 */
+    private val serverOpSeq = AtomicInteger(0)
+    private val pendingServerOps = ConcurrentHashMap<String, CompletableFuture<ServerOpResult>>()
+    private data class ServerOpResult(val errorId: String, val message: String, val extra: String?)
+
     /**
      * The token the HTTP transfer endpoints look this session up by. Handed to the tab in every state snapshot,
      * meaningless to anyone else: it names a session, not a server, and dies with the tab.
@@ -408,6 +413,7 @@ class WebSession(
         // 收尾过程中任何一步抛异常（历史上是 FileTransfer.onDisconnected 在连接已断开时抛
         // "The connection closed"，栈经 leave()→close()→Gateway finally 冒出来），都不能让
         // 剩下的清理（phase 复位、字段清空）被跳过——否则会留下一个「端口还开着、会话却卡住」的假死会话。
+        failPendingServerOps("连接已断开")
         runCatching { webLiveStop() }
         val c = client
         client = null
@@ -780,6 +786,120 @@ class WebSession(
 
     /** 这个会话的传输令牌。只随状态快照发给这一个标签页，别人拿到也用不上（它认的是会话不是服务器）。 */
     fun fileToken(): String = fileId
+
+    // ====== 服务器设置：封面与密码（仅此两项） ======
+    //
+    // 页面通过 HTTP 把原始封面字节或 JSON 密码交给网关，网关用当前连接的 FileTransfer / serveredit 落到 TeamSpeak。
+    // 密码值只出现在这一条命令里，不写 session.error，也不进日志。
+
+    fun updateServerBanner(bytes: ByteArray, type: Pictures.Type) {
+        if (type == Pictures.Type.SVG) throw ServerSettingError("服务器封面只支持 PNG、JPEG、WebP 或 GIF")
+        if (bytes.isEmpty()) throw ServerSettingError("封面图片为空")
+        if (bytes.size > MAX_SERVER_BANNER_BYTES) throw ServerSettingError("封面图片不能超过 5MB")
+        val c = client
+        if (c == null || c.state != TsClient.State.CONNECTED || phase != Phase.CONNECTED) {
+            throw ServerSettingError("还没有连上服务器")
+        }
+        val transfer = ft ?: throw ServerSettingError("还没有连上服务器")
+        val target = currentBannerTarget(c)
+        val name = serverBannerFileName(type)
+        val path = serverBannerPath(target.folder, name)
+        try {
+            transfer.upload(target.cid, path, bytes, filePassword(target.cid), false)
+        } catch (e: Exception) {
+            throw ServerSettingError(bannerUploadError(e))
+        }
+        val url = serverBannerUrl(name, target)
+        val key = bannerCacheKey(url)
+        // 先填缓存：notifyserverupdated 可能比 serveredit 的应答先到，maybeFetchBanner 会立刻命中，不再重复下载。
+        rememberBanner(key, bytes, type.mime)
+        val result = awaitServerEdit(c, "virtualserver_hostbanner_gfx_url", url)
+        if (result.errorId != "0") {
+            throw ServerSettingError(serverEditErrorMessage(result.errorId, result.message))
+        }
+        c.post {
+            if (client === c) {
+                model.serverVars["virtualserver_hostbanner_gfx_url"] = url
+                banner = bytes
+                bannerType = type.mime
+                currentBannerKey = key
+                lastBannerUrl = url
+                dirty.set(true)
+            }
+        }
+    }
+
+    fun updateServerPassword(password: String) {
+        val c = client
+        if (c == null || c.state != TsClient.State.CONNECTED || phase != Phase.CONNECTED) {
+            throw ServerSettingError("还没有连上服务器")
+        }
+        val hasPassword = password.isNotEmpty()
+        val result = awaitServerEdit(c, "virtualserver_password", password)
+        if (result.errorId != "0") {
+            throw ServerSettingError(serverPasswordErrorMessage(result.errorId))
+        }
+        c.post {
+            if (client === c) {
+                // 只保留“有密码”这个事实，别把密码本身继续留在 serverVars 里。
+                model.serverVars["virtualserver_password"] = if (hasPassword) "1" else ""
+                dirty.set(true)
+            }
+        }
+    }
+
+    private fun currentBannerTarget(c: TsClient): ServerBannerTarget {
+        val answer = CompletableFuture<ServerBannerTarget>()
+        try {
+            c.post { answer.complete(serverBannerTarget(model.serverVars["virtualserver_hostbanner_gfx_url"])) }
+        } catch (_: RejectedExecutionException) {
+            throw ServerSettingError("还没有连上服务器")
+        }
+        return try {
+            answer.get(5, TimeUnit.SECONDS)
+        } catch (e: TimeoutException) {
+            throw ServerSettingError("读取服务器设置超时")
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw ServerSettingError("操作已中断")
+        } catch (e: Exception) {
+            throw ServerSettingError("还没有连上服务器")
+        }
+    }
+
+    private fun awaitServerEdit(c: TsClient, key: String, value: String): ServerOpResult {
+        val rc = "server-set-" + serverOpSeq.incrementAndGet()
+        val future = CompletableFuture<ServerOpResult>()
+        pendingServerOps[rc] = future
+        try {
+            c.sendCommand(Commands.build("serveredit", key to value, "return_code" to rc))
+            return future.get(15, TimeUnit.SECONDS)
+        } catch (e: TimeoutException) {
+            throw ServerSettingError("等待服务器回应超时，请确认是否有权限修改服务器设置")
+        } catch (e: java.util.concurrent.ExecutionException) {
+            throw ServerSettingError(e.cause?.message?.takeIf { it.isNotBlank() } ?: "连接已断开")
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw ServerSettingError("操作已中断")
+        } catch (e: RejectedExecutionException) {
+            throw ServerSettingError("连接已断开")
+        } finally {
+            pendingServerOps.remove(rc)
+        }
+    }
+
+    private fun failPendingServerOps(message: String) {
+        val pending = pendingServerOps.values.toList()
+        pendingServerOps.clear()
+        for (future in pending) future.completeExceptionally(ServerSettingError(message))
+    }
+
+    private fun bannerUploadError(e: Throwable): String = when ((e as? FileTransfer.Error)?.code) {
+        FileTransfer.NO_PERMISSION -> "没有权限上传服务器封面"
+        FileTransfer.WRONG_PASSWORD -> "频道文件区有密码保护，无法上传服务器封面"
+        FileTransfer.FILE_EXISTS -> "同名封面文件已存在，请重试"
+        else -> fileError(e)
+    }
 
     // ====== Web-only 直播（LiveKit）：网关只签 token、记谁在播，媒体不经过这里 ======
 
@@ -1237,7 +1357,12 @@ class WebSession(
                 // 带 return_code 的是某一条命令的应答（文件传输、静默查询、频道管理），该由发命令的那一方处理：
                 // 空文件夹的 1281、没权限的 2568 都会这样回来，报到会话级就成了莫名其妙的红条
                 if (rc != null) {
-                    handleOpResult(rc, id, cmd["msg"].orEmpty(), cmd["extra_msg"], cmd["cid"]?.toIntOrNull())
+                    val setting = pendingServerOps.remove(rc)
+                    if (setting != null) {
+                        setting.complete(ServerOpResult(id.orEmpty(), cmd["msg"].orEmpty(), cmd["extra_msg"]))
+                    } else {
+                        handleOpResult(rc, id, cmd["msg"].orEmpty(), cmd["extra_msg"], cmd["cid"]?.toIntOrNull())
+                    }
                 } else if (id != null && id != "0") {
                     error = errorText(id, cmd["msg"].orEmpty(), cmd["extra_msg"])
                     dirty.set(true)
@@ -1303,6 +1428,7 @@ class WebSession(
         phase = Phase.IDLE
         client = null
         streams.reset()
+        failPendingServerOps("连接已断开")
         ft?.onDisconnected()
         ft = null
         error = reason
@@ -1406,6 +1532,8 @@ class WebSession(
             "createdAt" to v["virtualserver_created"]?.toLongOrNull(),
             "platform" to v["virtualserver_platform"],
             "version" to v["virtualserver_version"],
+            // 只暴露“是否需要密码”，实际密码永远不离开网关；拿不到变量就是 null（老服务器可能不提供）。
+            "passwordRequired" to passwordRequiredOf(v),
             "bannerUrl" to bannerUrl,
             "bannerLink" to v["virtualserver_hostbanner_url"]?.takeIf { it.startsWith("https://", true) },
             "hostbuttonUrl" to v["virtualserver_hostbutton_url"]?.takeIf { it.startsWith("http") },
