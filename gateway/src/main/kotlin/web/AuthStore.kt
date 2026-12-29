@@ -299,6 +299,33 @@ class AuthStore(val dbPath: String) : AutoCloseable {
         }
     }
 
+    /** 只查不删，用于 takeState 异常时的兜底排查。 */
+    fun findState(state: String, now: Long = System.currentTimeMillis()): StateRow? = synchronized(lock) {
+        cleanupExpiredStates(now)
+        connection.prepareStatement(
+            "SELECT state, mode, account_ref, redirect_to, expires_at FROM oauth_states WHERE state = ?"
+        ).use { ps ->
+            ps.setString(1, state)
+            ps.executeQuery().use { rs ->
+                if (!rs.next()) null
+                else StateRow(
+                    state = rs.getString("state"),
+                    mode = rs.getString("mode"),
+                    accountRef = rs.getString("account_ref"),
+                    redirectTo = rs.getString("redirect_to"),
+                    expiresAt = rs.getLong("expires_at"),
+                )
+            }
+        }
+    }
+
+    fun deleteState(state: String): Boolean = synchronized(lock) {
+        connection.prepareStatement("DELETE FROM oauth_states WHERE state = ?").use { ps ->
+            ps.setString(1, state)
+            ps.executeUpdate() > 0
+        }
+    }
+
     /** 一次性消费 state：取出即删除；过期或不存在返回 null。 */
     fun takeState(state: String, now: Long = System.currentTimeMillis()): StateRow? = synchronized(lock) {
         cleanupExpiredStates(now)
