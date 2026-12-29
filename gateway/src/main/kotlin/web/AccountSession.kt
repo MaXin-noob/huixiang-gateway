@@ -294,6 +294,7 @@ class AccountSession(
                     pushAccount()
                     pushBookmarks()
                     pushContacts()
+                    log("resume rejected: session invalid")
                     return@submit
                 }
                 if (closed) {
@@ -315,6 +316,7 @@ class AccountSession(
                     null
                 }
                 phase = "signedIn"
+                log("resume signed in")
                 pushAccount()
                 loadIdentities(restored)
                 loadProfile(restored)
