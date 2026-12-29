@@ -26,6 +26,55 @@ object AuthEnv {
     fun stateTtlSeconds(): Long =
         (System.getenv("AUTH_STATE_TTL_SECONDS")?.trim()?.toLongOrNull() ?: DEFAULT_STATE_TTL_SECONDS)
             .coerceIn(30L, 3600L)
+
+    /** AUTH_ENCRYPTION_KEY：base64 编码的 32 字节 AES-256 密钥；缺失或格式不对返回 null。 */
+    fun encryptionKey(): ByteArray? {
+        val raw = System.getenv("AUTH_ENCRYPTION_KEY")?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        return try {
+            Base64.getDecoder().decode(raw).takeIf { it.size == 32 }
+        } catch (_: Exception) {
+            null
+        }
+    }
+}
+
+/** AES-256-GCM：BLOB = nonce(12) || ciphertext || tag(16)。GitHub 与聚合登录共用同一把密钥。 */
+class AuthCrypto(key: ByteArray) {
+    private val keySpec = SecretKeySpec(key, "AES")
+    private val random = SecureRandom()
+
+    companion object {
+        private const val GCM_NONCE_BYTES = 12
+        private const val GCM_TAG_BITS = 128
+        private const val GCM_TAG_BYTES = GCM_TAG_BITS / 8
+    }
+
+    fun encrypt(plain: ByteArray): ByteArray {
+        val nonce = ByteArray(GCM_NONCE_BYTES)
+        random.nextBytes(nonce)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, keySpec, GCMParameterSpec(GCM_TAG_BITS, nonce))
+        val sealed = cipher.doFinal(plain)
+        return ByteArrayOutputStream(nonce.size + sealed.size).apply {
+            write(nonce)
+            write(sealed)
+        }.toByteArray()
+    }
+
+    /** 解密失败（格式不对、密钥不匹配、被篡改）返回 null。 */
+    fun decrypt(blob: ByteArray): ByteArray? {
+        if (blob.size < GCM_NONCE_BYTES + GCM_TAG_BYTES) return null
+        return try {
+            val nonce = blob.copyOfRange(0, GCM_NONCE_BYTES)
+            val body = blob.copyOfRange(GCM_NONCE_BYTES, blob.size)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, keySpec, GCMParameterSpec(GCM_TAG_BITS, nonce))
+            cipher.doFinal(body)
+        } catch (_: Exception) {
+            null
+        }
+    }
 }
 
 data class GitHubConfig(
@@ -50,15 +99,12 @@ class GitHubAuth(
     val config: GitHubConfig,
     private val http: CloudTransport = HttpsCloudTransport,
 ) {
-    private val random = SecureRandom()
+    private val crypto = AuthCrypto(config.encryptionKey)
 
     companion object {
         private const val AUTHORIZE_ENDPOINT = "https://github.com/login/oauth/authorize"
         private const val TOKEN_ENDPOINT = "https://github.com/login/oauth/access_token"
         private const val USER_ENDPOINT = "https://api.github.com/user"
-        private const val GCM_NONCE_BYTES = 12
-        private const val GCM_TAG_BITS = 128
-        private const val GCM_TAG_BYTES = GCM_TAG_BITS / 8
 
         /**
          * 从环境变量构造；缺少必填配置或密钥长度不是 32 字节时返回 null（路由会按未配置处理）。
@@ -67,14 +113,8 @@ class GitHubAuth(
             val clientId = System.getenv("GITHUB_CLIENT_ID")?.trim().orEmpty()
             val clientSecret = System.getenv("GITHUB_CLIENT_SECRET")?.trim().orEmpty()
             val redirectUri = System.getenv("GITHUB_REDIRECT_URI")?.trim().orEmpty()
-            val keyRaw = System.getenv("AUTH_ENCRYPTION_KEY")?.trim().orEmpty()
-            if (clientId.isEmpty() || clientSecret.isEmpty() || redirectUri.isEmpty() || keyRaw.isEmpty()) return null
-            val key = try {
-                Base64.getDecoder().decode(keyRaw)
-            } catch (_: Exception) {
-                return null
-            }
-            if (key.size != 32) return null
+            if (clientId.isEmpty() || clientSecret.isEmpty() || redirectUri.isEmpty()) return null
+            val key = AuthEnv.encryptionKey() ?: return null
             return GitHubAuth(
                 GitHubConfig(
                     clientId = clientId,
@@ -182,29 +222,8 @@ class GitHubAuth(
     }
 
     /** AES-256-GCM：BLOB = nonce(12) || ciphertext || tag(16)。 */
-    fun encrypt(plain: ByteArray): ByteArray {
-        val nonce = ByteArray(GCM_NONCE_BYTES)
-        random.nextBytes(nonce)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(config.encryptionKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, nonce))
-        val sealed = cipher.doFinal(plain)
-        return ByteArrayOutputStream(nonce.size + sealed.size).apply {
-            write(nonce)
-            write(sealed)
-        }.toByteArray()
-    }
+    fun encrypt(plain: ByteArray): ByteArray = crypto.encrypt(plain)
 
     /** 解密失败（格式不对、密钥不匹配、被篡改）返回 null。 */
-    fun decrypt(blob: ByteArray): ByteArray? {
-        if (blob.size < GCM_NONCE_BYTES + GCM_TAG_BYTES) return null
-        return try {
-            val nonce = blob.copyOfRange(0, GCM_NONCE_BYTES)
-            val body = blob.copyOfRange(GCM_NONCE_BYTES, blob.size)
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(config.encryptionKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, nonce))
-            cipher.doFinal(body)
-        } catch (_: Exception) {
-            null
-        }
-    }
+    fun decrypt(blob: ByteArray): ByteArray? = crypto.decrypt(blob)
 }
