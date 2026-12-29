@@ -100,7 +100,8 @@ node -v && npm -v
 ```bash
 sudo mkdir -p /opt/huixiang
 sudo chown "$USER:$USER" /opt/huixiang
-git clone https://github.com/MaXin-noob/huixiang-web.git /opt/huixiang
+git clone https://github.com/MaXin-noob/huixiang-gateway.git /opt/huixiang
+git clone https://github.com/MaXin-noob/huixiang-web.git /opt/huixiang/client
 cd /opt/huixiang
 git log --oneline -1
 ```
@@ -134,10 +135,12 @@ ls /opt/huixiang/gateway/build/install/webgateway/bin/webgateway
 
 ## 6. 构建前端
 
+下文以两个独立仓库、同域托管为例。请先准备 pnpm 10.12.4，并确认 `DOMAIN` 指向自己的网关域名。构建时显式设置网关地址，留空会回退到项目默认生产网关。若前端另行托管，可跳过本机前端构建，在托管平台设置相同的构建变量，并将前端源加入网关的 `ALLOWED_ORIGINS`。
+
 ```bash
 cd /opt/huixiang/client
-npm ci
-npm run build
+pnpm install --frozen-lockfile
+VITE_GATEWAY_ORIGIN="https://$DOMAIN" pnpm run build
 ```
 
 **验收**
@@ -277,6 +280,12 @@ curl -sI https://$DOMAIN/healthz | head -1     # 期望 HTTP/2 200 或 HTTP/1.1 
 
 > 如果域名还没解析到这台机器，certbot 会失败。先加 A 记录、等 DNS 生效（`dig +short $DOMAIN` 能看到本机 IP），再重跑 certbot。
 
+### 可选的网页直播服务
+
+启动时网关按配置选用一家服务。可设 `LIVE_PROVIDER=livekit` 或 `LIVE_PROVIDER=volcengine`，省略时自动识别唯一配置完整的服务。两套配置都完整、指定厂商与配置不符或指定厂商缺少必填项都会导致启动失败。全部留空可继续使用点对点共享。
+
+选择火山引擎时，设置 `VOLC_RTC_APP_ID` 和 `VOLC_RTC_APP_KEY`，无需部署下节的 LiveKit 服务。两种模式都需要把 `POST /rtc/token` 和 `POST /rtc/state` 转发到网关。
+
 ### 8.1 可选：启用网页直播（LiveKit）
 
 不做这一步也能正常用文字、语音、屏幕共享（WebRTC 点对点）和文件；只是聊天区「共享屏幕 - 网页直播（LiveKit）」不可用。**LiveKit 是独立服务，不随网关进程启动。** 同频道支持多人同时开播，观众按人选择看谁的画面。
@@ -340,6 +349,15 @@ sudo ufw allow 3478/tcp
 5）在 Nginx 站点的 `server { ... }` 里加 `/rtc` 反代（LiveKit 客户端会连 `wss://域名/rtc`）：
 
 ```nginx
+# 这两个控制接口由网关处理。使用容器端口映射时改成宿主机实际端口。
+location = /rtc/token {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_set_header Host $host;
+}
+location = /rtc/state {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_set_header Host $host;
+}
 location /rtc {
     proxy_pass http://127.0.0.1:7880;
     proxy_http_version 1.1;
@@ -450,9 +468,10 @@ Origins accepted: https://ts.example.com
 ```bash
 cd /opt/huixiang
 sudo systemctl stop huixiang
-git pull
+git pull --ff-only
+git -C client pull --ff-only
 cd gateway && ../gradlew installDist --no-daemon --console=plain
-cd ../client && npm ci && npm run build
+cd ../client && pnpm install --frozen-lockfile && VITE_GATEWAY_ORIGIN="https://$DOMAIN" pnpm run build
 cd /opt/huixiang
 sudo chown -R huixiang:huixiang /opt/huixiang
 sudo systemctl start huixiang
@@ -467,9 +486,10 @@ cd deploy && bash verify.sh https://$DOMAIN "$ACCESS_TOKEN"
 cd /opt/huixiang
 sudo systemctl stop huixiang
 git log --oneline -5                      # 找到上一个好的提交
-git checkout <提交号>
+git checkout <网关提交号>
+git -C client checkout <前端提交号>
 cd gateway && ../gradlew installDist --no-daemon
-cd ../client && npm ci && npm run build
+cd ../client && pnpm install --frozen-lockfile && VITE_GATEWAY_ORIGIN="https://$DOMAIN" pnpm run build
 sudo systemctl start huixiang
 ```
 
@@ -506,7 +526,19 @@ sudo systemctl restart huixiang
 
 ---
 
-## 附录 B：环境变量全表
+## 附录 B：环境变量与第三方登录
+
+第三方登录需要可写的 SQLite 数据库、有效的加密密钥和对应平台配置。先用 myTeamSpeak 登录，再通过设置页绑定。绑定流程依赖「记住登录」Cookie 和网关内存中的有效会话，请保持 `ACCOUNT_REMEMBER_DAYS` 大于 0。重启会清空内存会话，第三方绑定可在持久化数据库及原密钥仍可用时恢复有效快照。
+
+| 变量 | 用途 |
+|---|---|
+| `AUTH_DB_PATH` | 默认 `/opt/huixiang/data/auth.db`。保存授权状态、绑定标识和加密的 myTeamSpeak 会话快照。容器挂载到 `/data` 时显式设为 `/data/auth.db`。 |
+| `AUTH_ENCRYPTION_KEY` | 32 字节随机密钥的标准 Base64 编码。仅在服务端配置，单独保管。更换后旧快照无法用新密钥解密。 |
+| `WEB_APP_ORIGIN` | 授权完成后返回的前端源，自建时显式设为自己的前端地址。 |
+| `AUTH_STATE_TTL_SECONDS` | 默认 300 秒，限制在 30 至 3600 秒之间。Mapay 的实际有效期至少 600 秒。 |
+| `GITHUB_CLIENT_ID`、`GITHUB_CLIENT_SECRET`、`GITHUB_REDIRECT_URI` | GitHub OAuth 应用配置。回调地址使用网关的 `/auth/github/callback`，与平台注册值一致。 |
+| `MAPAY_APPID`、`MAPAY_APPKEY`、`MAPAY_REDIRECT_URI` | 支持 qq、wx、alipay。自建时将回调基址设为网关的 `/auth/mapay/callback`。网关会追加 `/{state}`，反代需保留完整路径和查询参数。可用 `MAPAY_API_BASE` 覆盖服务地址。 |
+| `LIVE_PROVIDER`、`VOLC_RTC_APP_ID`、`VOLC_RTC_APP_KEY` | 直播服务选择与火山引擎凭据。与 LiveKit 二选一。 |
 
 配置写在 `/etc/huixiang/env`，改完 `sudo systemctl restart huixiang`。
 
@@ -514,7 +546,7 @@ sudo systemctl restart huixiang
 |---|---|---|
 | `PORT` | `8080` | 监听端口 |
 | `HOST` | `127.0.0.1` | 监听地址。**不要改成 0.0.0.0**，那会绕过 Nginx 的 TLS 直接暴露 |
-| `WEB_DIST` | `client/dist` | 前端产物目录。生产环境用绝对路径 |
+| `WEB_DIST` | `web/client/dist` | 前端产物目录。生产环境用绝对路径 |
 | `ACCESS_TOKEN` | 空 | 共享访问口令。**不设等于把服务器当免费代理** |
 | `ALLOWED_ORIGINS` | 空 | 允许的页面来源，逗号分隔。留空只接受同源 |
 | `ALLOWED_INTERNAL_HOSTS` | 空 | 允许精确解析到内网/回环地址的 TeamSpeak 服务器域名，逗号分隔、大小写不敏感。仅精确命中的主机跳过 `isInternal` 的 SSRF 内网拒绝；用于网关与本机/内网 TeamSpeak 同机部署、目标被 `isInternal` 拦截的场景。只填明确的服务器域名，不要通配或通用网段 |
@@ -539,7 +571,7 @@ sudo systemctl restart huixiang
 
 > **这份 Dockerfile 没有在真实 Docker 环境里跑过**（开发环境没装 Docker）。如果下面的命令失败，请回到第 5～8 节的 systemd 路径，那条是实测过的。
 
-`Dockerfile` 是三阶段构建：node 编前端 → JDK 编后端 → JRE 运行时。
+`Dockerfile` 使用 JDK 构建网关、JRE 运行网关。镜像不含前端产物，请单独托管前端或挂载产物并设置 `WEB_DIST`。
 
 ```bash
 cd /opt/huixiang
@@ -547,6 +579,9 @@ sudo docker build -f Dockerfile -t huixiang-web .
 sudo docker run -d --name huixiang \
   --restart=always \
   -p 127.0.0.1:8080:8080 \
+  -v /opt/huixiang/data:/data \
+  -e AUTH_DB_PATH=/data/auth.db \
+  -e CHAT_HISTORY_DIR=/data/chat-history \
   -e HOST=0.0.0.0 \
   -e ACCESS_TOKEN="$ACCESS_TOKEN" \
   -e ALLOWED_ORIGINS="https://$DOMAIN" \
@@ -572,7 +607,7 @@ Nginx 部分和第 8 节完全一样。
 ```bash
 # 本地，在仓库根目录
 cd gateway && ../gradlew installDist --no-daemon
-cd ../client && npm ci && npm run build
+cd ../client && pnpm install --frozen-lockfile && VITE_GATEWAY_ORIGIN="https://$DOMAIN" pnpm run build
 cd /path/to/huixiang
 tar czf huixiang-web.tar.gz \
   gateway/build/install/webgateway \
