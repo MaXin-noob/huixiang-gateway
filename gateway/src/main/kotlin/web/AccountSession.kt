@@ -52,6 +52,36 @@ class AccountSession(
         /** The same ceiling MyTsProfile applies; checked before an HTTP upload leaves memory. */
         const val MAX_AVATAR_BYTES = 512 * 1024
 
+        /** Rebuild a myTS session from a remembered snapshot (used by resume and GitHub login). */
+        fun restoredSession(saved: RememberedAccount): MyTsAccount.Session = MyTsAccount.Session(
+            token = saved.token,
+            username = saved.username,
+            syncKey = saved.syncKey?.copyOf(),
+            bookmarkKeyError = saved.bookmarkKeyError,
+            email = saved.email,
+            voiceMaterial = try {
+                saved.voiceMaterial?.let { MyTsVoiceMaterial.decodeFromStorage(it) }
+            } catch (_: Exception) {
+                null
+            },
+            voiceMaterialError = saved.voiceMaterialError,
+        )
+
+        /**
+         * Ask myTeamSpeak whether the snapshot is still valid:
+         * true = valid, false = session revoked/expired, null = transport/other failure.
+         */
+        fun snapshotValid(saved: RememberedAccount): Boolean? {
+            val restored = restoredSession(saved)
+            return try {
+                MyTsAccount().valid(restored)
+            } catch (_: Exception) {
+                null
+            } finally {
+                restored.syncKey?.fill(0)
+            }
+        }
+
         fun avatarErrorText(code: String): String = when {
             code == "MYTS_103" -> "账号会话已过期，请重新登录"
             code == "AVATAR_IMAGE" -> "头像需要是 PNG，且不超过 320×320 / 512 KB"
@@ -99,6 +129,8 @@ class AccountSession(
     fun voiceIdentity(): MyTsVoiceIdentity? = voiceIdentity
     /** Resolve only an unambiguous account identity; never expose its private key to the page. */
     fun isSignedIn(): Boolean = phase == "signedIn"
+    /** The signed-in myTS account name, or null while signed out/busy. */
+    fun signedInUsername(): String? = if (phase == "signedIn") username.takeIf { it.isNotBlank() } else null
     fun hasAccountOrPending(): Boolean = session != null || phase == "busy"
     fun syncedIdentity(selectedId: String?): tsproto.Identity? = if (isSignedIn() && !identitiesLoading && identitiesError == null)
         automaticAccountIdentity(session, identitiesOwner, syncedIdentities, selectedId) else null
