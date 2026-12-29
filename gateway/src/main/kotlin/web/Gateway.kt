@@ -1116,6 +1116,7 @@ fun Application.gateway(
                 log = { log.info("[$ip] $it") },
                 history = history,
                 remembered = remembered,
+                isAccountBound = { username -> authStore.hasThirdPartyBinding(username) },
             )
             try {
                 // The password travels in a message, not in the URL, so it stays out of proxy and server logs.
@@ -1437,6 +1438,21 @@ private fun ApplicationCall.currentMytsUsername(): String? {
     val cookie = request.cookies[ACCOUNT_COOKIE] ?: return null
     if (!validResumeId(cookie)) return null
     return RememberedAccounts.get(cookie)?.username?.takeIf { it.isNotBlank() }
+}
+
+/**
+ * 当前 myTS 账号名是否已存在 GitHub 或 QQ/微信绑定；用于 logout 时决定是否保留 myTS token，
+ * 避免绑定快照里的 token 被主动吊销。
+ */
+private fun AuthStore?.hasThirdPartyBinding(username: String): Boolean {
+    val store = this ?: return false
+    if (username.isBlank()) return false
+    return try {
+        store.findBindingByMytsUsername(username) != null ||
+            store.findMapayBindingsByMytsUsername(username).isNotEmpty()
+    } catch (_: Exception) {
+        false
+    }
 }
 
 /** A single path segment: no '/', no "..", not blank, not absurdly long. */

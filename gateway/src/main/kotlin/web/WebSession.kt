@@ -47,6 +47,8 @@ class WebSession(
      */
     private val remembered: Pair<String, RememberedAccount>? = null,
     private val log: (String) -> Unit = {},
+    /** Whether the myTS username has a persistent third-party login binding (see [AccountSession.logout]). */
+    private val isAccountBound: (String) -> Boolean = { false },
 ) : TsClient.Listener {
 
     /** Where the tab is written to: a WebSocket in practice, a list in tests. */
@@ -211,6 +213,7 @@ class WebSession(
         fileToken = fileId,
         log = { log("account: $it") },
         onSignedIn = { rememberNow() },
+        isBoundAccount = isAccountBound,
     )
 
     /** The tab's cloud chat over Matrix; shares [account]'s myTeamSpeak session, so it needs a signed-in account. */

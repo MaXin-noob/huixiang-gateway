@@ -47,6 +47,11 @@ class AccountSession(
     private val log: (String) -> Unit = {},
     /** Called on the account worker after a successful *password* login, never after a resume. */
     private val onSignedIn: () -> Unit = {},
+    /**
+     * 是否已绑定第三方登录（GitHub / QQ / 微信）。已绑定时 logout 不吊销当前 myTS 会话 token，
+     * 否则绑定表里保存的快照 token 会立刻失效，第三方再次登录必然报「登录已失效」。
+     */
+    private val isBoundAccount: (String) -> Boolean = { false },
 ) {
     companion object {
         /** The same ceiling MyTsProfile applies; checked before an HTTP upload leaves memory. */
@@ -202,12 +207,18 @@ class AccountSession(
         if (closed) return
         submit {
             val old = session
+            val oldUsername = username
+            val keepForBinding = old != null && try {
+                isBoundAccount(oldUsername)
+            } catch (_: Exception) {
+                false
+            }
             clear()
             pushAccount()
             pushBookmarks()
             pushContacts()
-            // Only the session this gateway made, and never one imported from another device.
-            if (old != null) try {
+            // 已绑定第三方的账号保留 token，供绑定快照恢复；其余会话仍按原逻辑由网关主动吊销。
+            if (old != null && !keepForBinding) try {
                 MyTsAccount().revokeOwnSession(old)
             } catch (e: Exception) {
                 log("revoke on logout failed: ${e.message}")
