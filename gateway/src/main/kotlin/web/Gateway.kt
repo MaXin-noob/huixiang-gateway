@@ -1098,9 +1098,13 @@ fun Application.gateway(
             val out = Channel<Frame>(capacity = 256)
             val sender = launch { for (f in out) send(f) }
             // 浏览器若带着「记住我」cookie，就在这里把它换成账号快照；过期或未知的 id 当没带处理。
-            val remembered = call.request.cookies[ACCOUNT_COOKIE]
+            val cookieId = call.request.cookies[ACCOUNT_COOKIE]
+            val remembered = cookieId
                 ?.takeIf { RememberedAccounts.enabled }
                 ?.let { id -> RememberedAccounts.get(id)?.let { id to it } }
+            if (cookieId != null) {
+                log.info("[$ip] account cookie ${if (remembered != null) "accepted" else "unknown/expired"}")
+            }
             val session = WebSession(
                 sink = object : WebSession.Sink {
                     override fun text(json: String) {
@@ -1274,7 +1278,10 @@ private suspend fun ApplicationCall.deliverMapayOutcome(outcome: MapayCallbackOu
         return
     }
     if (outcome.result == "ok" && outcome.rememberedId != null) {
-        response.header(HttpHeaders.SetCookie, accountCookie(this, outcome.rememberedId, RememberedAccounts.ttlSeconds))
+        response.headers.append(
+            HttpHeaders.SetCookie,
+            accountCookie(this, outcome.rememberedId, RememberedAccounts.ttlSeconds),
+        )
     }
     redirectTo("$origin/?mapay_login=${outcome.result}&mapay_type=${outcome.provider}")
 }
@@ -1362,7 +1369,10 @@ private suspend fun ApplicationCall.handleGitHubCallback(
             redirectTo("$origin/?github_login=error")
             return
         }
-        response.header(HttpHeaders.SetCookie, accountCookie(this, id, RememberedAccounts.ttlSeconds))
+        response.headers.append(
+            HttpHeaders.SetCookie,
+            accountCookie(this, id, RememberedAccounts.ttlSeconds),
+        )
         redirectTo("$origin/?github_login=ok")
     } else {
         redirectTo("$origin/?github_login=${outcome.result}")
