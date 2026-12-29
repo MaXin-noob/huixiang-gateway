@@ -80,4 +80,42 @@ class AuthStoreTest {
         assertEquals(100, tokens.size)
         assertTrue(tokens.all { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } })
     }
+
+    @Test fun storesMapayBindingsPerProviderAndSocialUid() = withStore("auth.db") { store, _ ->
+        assertNull(store.getMapayBinding("qq", "uid-1"))
+        val blob = byteArrayOf(4, 5, 6)
+        store.upsertMapayBinding(
+            provider = "qq",
+            socialUid = "uid-1",
+            providerNickname = "大白",
+            mytsUsername = "alice",
+            mytsEmail = "alice@example.com",
+            encryptedSession = blob,
+            now = 1000L,
+        )
+        store.upsertMapayBinding("wx", "uid-2", null, "alice", null, byteArrayOf(7), now = 2000L)
+        val first = assertNotNull(store.getMapayBinding("qq", "uid-1"))
+        assertEquals("大白", first.providerNickname)
+        assertEquals("alice", first.mytsUsername)
+        assertTrue(blob.contentEquals(first.mytsSession))
+        assertEquals(1000L, first.createdAt)
+        assertEquals(1000L, first.updatedAt)
+
+        val updated = byteArrayOf(8, 9)
+        store.upsertMapayBinding("qq", "uid-1", null, "alice", null, updated, now = 3000L)
+        val second = assertNotNull(store.getMapayBinding("qq", "uid-1"))
+        assertNull(second.providerNickname)
+        assertTrue(updated.contentEquals(second.mytsSession))
+        assertEquals(1000L, second.createdAt)
+        assertEquals(3000L, second.updatedAt)
+
+        val all = store.findMapayBindingsByMytsUsername("alice")
+        assertEquals(2, all.size)
+        assertEquals(setOf("qq", "wx"), all.map { it.provider }.toSet())
+        // Deleting one provider leaves the other binding intact.
+        assertEquals(1, store.deleteMapayBindingsByMytsUsernameAndProvider("alice", "qq"))
+        assertNull(store.getMapayBinding("qq", "uid-1"))
+        assertNotNull(store.getMapayBinding("wx", "uid-2"))
+        assertEquals(0, store.deleteMapayBindingsByMytsUsernameAndProvider("alice", "qq"))
+    }
 }

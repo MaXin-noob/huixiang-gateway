@@ -262,8 +262,11 @@ fun main() {
     val gitHubAuth = GitHubAuth.fromEnvironment()
     if (gitHubAuth == null) log.warn("GitHub OAuth is not configured: /auth/github/* login and bind are disabled")
     else log.info("GitHub OAuth configured (callback ${gitHubAuth.config.redirectUri})")
+    val mapayAuth = MapayAuth.fromEnvironment()
+    if (mapayAuth == null) log.warn("Mapay login is not configured: /auth/mapay/* login and bind are disabled")
+    else log.info("Mapay login configured (callback ${mapayAuth.config.redirectUri})")
     embeddedServer(Netty, port = port, host = host) {
-        gateway(dist, access, history, authStore, gitHubAuth)
+        gateway(dist, access, history, authStore, gitHubAuth, mapayAuth)
     }.start(wait = true)
 }
 
@@ -273,6 +276,7 @@ fun Application.gateway(
     history: ChannelHistory,
     authStore: AuthStore? = null,
     gitHubAuth: GitHubAuth? = null,
+    mapayAuth: MapayAuth? = null,
 ) {
     install(WebSockets) {
         pingPeriodMillis = 20_000
@@ -766,6 +770,153 @@ fun Application.gateway(
         }
 
         /**
+         * 聚合登录（QQ / 微信）：与 GitHub 相同的 登录 / 绑定 / 解绑 状态机。
+         * appkey 只在网关服务端调用 connect.php，绝不下发前端；state 一次性存放在 oauth_states。
+         */
+        get("/auth/mapay/start") {
+            val origin = AuthEnv.webAppOrigin()
+            val provider = MapayAuth.normalizeProvider(call.request.queryParameters["type"])
+            val mapay = mapayAuth
+            val store = authStore
+            if (provider == null) {
+                call.redirectTo("$origin/?mapay_login=error")
+                return@get
+            }
+            if (mapay == null || store == null) {
+                call.redirectTo("$origin/?mapay_login=error&mapay_type=$provider")
+                return@get
+            }
+            val state = AuthStore.newStateToken()
+            val expiresAt = System.currentTimeMillis() + AuthEnv.stateTtlSeconds() * 1000
+            try {
+                store.putState(state, "mapay_login", null, provider, expiresAt)
+            } catch (e: Exception) {
+                log.info("mapay login state store failed: ${e.javaClass.simpleName}")
+                call.redirectTo("$origin/?mapay_login=error&mapay_type=$provider")
+                return@get
+            }
+            val callback = MapayAuth.callbackWithState(mapay.config.redirectUri, state)
+            val url = try {
+                withContext(Dispatchers.IO) { mapay.loginUrl(provider, callback) }
+            } catch (_: Exception) {
+                null
+            }
+            if (url == null) {
+                call.redirectTo("$origin/?mapay_login=error&mapay_type=$provider")
+                return@get
+            }
+            call.redirectTo(url)
+        }
+
+        get("/auth/mapay/bind/start") {
+            val origin = AuthEnv.webAppOrigin()
+            val provider = MapayAuth.normalizeProvider(call.request.queryParameters["type"])
+            val mapay = mapayAuth
+            val store = authStore
+            if (provider == null) {
+                call.redirectTo("$origin/?mapay_bind=error")
+                return@get
+            }
+            if (mapay == null || store == null) {
+                call.redirectTo("$origin/?mapay_bind=error&mapay_type=$provider")
+                return@get
+            }
+            if (!RememberedAccounts.enabled) {
+                call.redirectTo("$origin/?mapay_bind=disabled&mapay_type=$provider")
+                return@get
+            }
+            val cookieId = call.request.cookies[ACCOUNT_COOKIE]
+            if (cookieId == null || !validResumeId(cookieId) || RememberedAccounts.get(cookieId) == null) {
+                call.redirectTo("$origin/?mapay_bind=login&mapay_type=$provider")
+                return@get
+            }
+            val state = AuthStore.newStateToken()
+            val expiresAt = System.currentTimeMillis() + AuthEnv.stateTtlSeconds() * 1000
+            try {
+                store.putState(state, "mapay_bind", cookieId, provider, expiresAt)
+            } catch (e: Exception) {
+                log.info("mapay bind state store failed: ${e.javaClass.simpleName}")
+                call.redirectTo("$origin/?mapay_bind=error&mapay_type=$provider")
+                return@get
+            }
+            val callback = MapayAuth.callbackWithState(mapay.config.redirectUri, state)
+            val url = try {
+                withContext(Dispatchers.IO) { mapay.loginUrl(provider, callback) }
+            } catch (_: Exception) {
+                null
+            }
+            if (url == null) {
+                call.redirectTo("$origin/?mapay_bind=error&mapay_type=$provider")
+                return@get
+            }
+            call.redirectTo(url)
+        }
+
+        get("/auth/mapay/callback/{state}") {
+            call.handleMapayCallback(authStore, mapayAuth, call.parameters["state"])
+        }
+
+        get("/auth/mapay/status") {
+            val username = call.currentMytsUsername()
+            val rows = if (authStore != null && username != null) {
+                try {
+                    authStore.findMapayBindingsByMytsUsername(username)
+                } catch (e: Exception) {
+                    log.info("mapay binding lookup failed: ${e.javaClass.simpleName}")
+                    emptyList()
+                }
+            } else emptyList()
+            val latest = rows.groupBy { it.provider }.mapValues { (_, list) ->
+                list.maxByOrNull { it.updatedAt }
+            }
+            fun item(provider: String): Map<String, Any?> {
+                val binding = latest[provider]
+                return linkedMapOf(
+                    "bound" to (binding != null),
+                    "login" to binding?.providerNickname?.takeIf { it.isNotBlank() },
+                )
+            }
+            val payload = linkedMapOf<String, Any?>(
+                "bindings" to linkedMapOf(
+                    "qq" to item("qq"),
+                    "wx" to item("wx"),
+                ),
+                "rememberEnabled" to RememberedAccounts.enabled,
+            )
+            call.respondText(Json.write(payload), io.ktor.http.ContentType.Application.Json)
+        }
+
+        post("/auth/mapay/unbind") {
+            if (!access.originAllowed(call)) {
+                call.respond(HttpStatusCode.Forbidden, "origin not allowed")
+                return@post
+            }
+            val provider = MapayAuth.normalizeProvider(call.request.queryParameters["type"])
+            if (provider == null) {
+                call.respond(HttpStatusCode.BadRequest, "不支持的登录方式")
+                return@post
+            }
+            val store = authStore
+            if (store == null) {
+                call.respond(HttpStatusCode.ServiceUnavailable, "聚合登录未配置")
+                return@post
+            }
+            val username = call.currentMytsUsername()
+            if (username == null) {
+                call.respond(HttpStatusCode.Unauthorized, "会话已结束，刷新页面再连一次")
+                return@post
+            }
+            try {
+                store.deleteMapayBindingsByMytsUsernameAndProvider(username, provider)
+            } catch (e: Exception) {
+                log.info("mapay unbind failed: ${e.javaClass.simpleName}")
+                call.respond(HttpStatusCode.InternalServerError, "解绑失败，请稍后重试")
+                return@post
+            }
+            call.respond(HttpStatusCode.NoContent)
+        }
+
+        /**
          * 一个文件的字节：从频道文件区流到浏览器，一个字节都不落在这台机器上。
          *
          * 认 `X-File-Token`（状态快照里下发的会话令牌），它只对这一个标签页的这一个会话有效。开流之前先查
@@ -1182,6 +1333,94 @@ private suspend fun ApplicationCall.handleGitHubCallback(
         redirectTo("$origin/?github_login=ok")
     } else {
         redirectTo("$origin/?github_login=${outcome.result}")
+    }
+}
+
+/**
+ * 聚合登录回调：路径中的一次性 state 定位登录/绑定意图，服务端用 code 换 social_uid 后
+ * 查 mapay_bindings。失败只回固定结果码，不泄露 appkey 或第三方响应细节。
+ */
+private suspend fun ApplicationCall.handleMapayCallback(
+    store: AuthStore?,
+    mapay: MapayAuth?,
+    rawState: String?,
+) {
+    val origin = AuthEnv.webAppOrigin()
+    val state = rawState?.trim().orEmpty()
+    val row = if (store != null && state.isNotEmpty()) {
+        try {
+            store.takeState(state)
+        } catch (_: Exception) {
+            null
+        }
+    } else null
+    val mode = row?.mode
+    if (store == null || mapay == null || row == null || (mode != "mapay_login" && mode != "mapay_bind")) {
+        redirectTo("$origin/?mapay_login=error")
+        return
+    }
+    val isBind = mode == "mapay_bind"
+    val provider = MapayAuth.normalizeProvider(row.redirectTo)
+    if (provider == null) {
+        redirectTo("$origin/?mapay_login=error")
+        return
+    }
+    val key = if (isBind) "mapay_bind" else "mapay_login"
+    val code = request.queryParameters["code"]
+    if (code.isNullOrBlank()) {
+        redirectTo("$origin/?$key=error&mapay_type=$provider")
+        return
+    }
+    val outcome = try {
+        withContext(Dispatchers.IO) {
+            val user = mapay.exchangeCode(provider, code) ?: return@withContext GitHubCallbackResult("error")
+            if (isBind) {
+                val ref = row.accountRef
+                val saved = if (ref.isNullOrBlank()) null else RememberedAccounts.get(ref)
+                if (saved == null) return@withContext GitHubCallbackResult("expired")
+                val encrypted = mapay.encrypt(GitHubAuth.encodeSnapshot(saved))
+                store.upsertMapayBinding(
+                    provider = provider,
+                    socialUid = user.socialUid,
+                    providerNickname = user.nickname.ifBlank { null },
+                    mytsUsername = saved.username,
+                    mytsEmail = saved.email.ifBlank { null },
+                    encryptedSession = encrypted,
+                )
+                GitHubCallbackResult("ok")
+            } else {
+                val binding = store.getMapayBinding(provider, user.socialUid)
+                    ?: return@withContext GitHubCallbackResult("unbound")
+                val plain = mapay.decrypt(binding.mytsSession)
+                    ?: return@withContext GitHubCallbackResult("expired")
+                val saved = GitHubAuth.decodeSnapshot(plain)
+                    ?: return@withContext GitHubCallbackResult("expired")
+                when (AccountSession.snapshotValid(saved)) {
+                    true -> GitHubCallbackResult("ok", saved)
+                    false -> GitHubCallbackResult("expired")
+                    null -> GitHubCallbackResult("error")
+                }
+            }
+        }
+    } catch (e: Exception) {
+        log.info("mapay ${if (isBind) "bind" else "login"} callback failed: ${e.javaClass.simpleName}")
+        GitHubCallbackResult("error")
+    }
+    if (isBind) {
+        redirectTo("$origin/?mapay_bind=${outcome.result}&mapay_type=$provider")
+        return
+    }
+    if (outcome.result == "ok") {
+        val saved = outcome.account
+        val id = if (saved == null) null else RememberedAccounts.put(saved)
+        if (saved == null || id == null) {
+            redirectTo("$origin/?mapay_login=error&mapay_type=$provider")
+            return
+        }
+        response.header(HttpHeaders.SetCookie, accountCookie(this, id, RememberedAccounts.ttlSeconds))
+        redirectTo("$origin/?mapay_login=ok&mapay_type=$provider")
+    } else {
+        redirectTo("$origin/?mapay_login=${outcome.result}&mapay_type=$provider")
     }
 }
 

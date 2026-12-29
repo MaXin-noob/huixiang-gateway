@@ -26,6 +26,17 @@ class AuthStore(val dbPath: String) : AutoCloseable {
         val updatedAt: Long,
     )
 
+    data class MapayBinding(
+        val provider: String,
+        val socialUid: String,
+        val providerNickname: String?,
+        val mytsUsername: String,
+        val mytsEmail: String?,
+        val mytsSession: ByteArray,
+        val createdAt: Long,
+        val updatedAt: Long,
+    )
+
     data class StateRow(
         val state: String,
         val mode: String,
@@ -78,7 +89,23 @@ class AuthStore(val dbPath: String) : AutoCloseable {
                 )
                 """.trimIndent()
             )
+            st.executeUpdate(
+                """
+                CREATE TABLE IF NOT EXISTS mapay_bindings (
+                  provider          TEXT NOT NULL,
+                  social_uid        TEXT NOT NULL,
+                  provider_nickname TEXT,
+                  myts_username     TEXT NOT NULL,
+                  myts_email        TEXT,
+                  myts_session      BLOB NOT NULL,
+                  created_at        INTEGER NOT NULL,
+                  updated_at        INTEGER NOT NULL,
+                  PRIMARY KEY (provider, social_uid)
+                )
+                """.trimIndent()
+            )
             st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_github_bindings_myts ON github_bindings(myts_username)")
+            st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_mapay_bindings_myts ON mapay_bindings(myts_username)")
         }
     }
 
@@ -167,6 +194,86 @@ class AuthStore(val dbPath: String) : AutoCloseable {
     fun deleteBindingsByMytsUsername(mytsUsername: String): Int = synchronized(lock) {
         connection.prepareStatement("DELETE FROM github_bindings WHERE myts_username = ?").use { ps ->
             ps.setString(1, mytsUsername)
+            ps.executeUpdate()
+        }
+    }
+
+    fun getMapayBinding(provider: String, socialUid: String): MapayBinding? = synchronized(lock) {
+        connection.prepareStatement(
+            "SELECT provider, social_uid, provider_nickname, myts_username, myts_email, myts_session, created_at, updated_at " +
+                "FROM mapay_bindings WHERE provider = ? AND social_uid = ?"
+        ).use { ps ->
+            ps.setString(1, provider)
+            ps.setString(2, socialUid)
+            ps.executeQuery().use { rs -> if (rs.next()) rs.toMapayBinding() else null }
+        }
+    }
+
+    fun findMapayBindingsByMytsUsername(mytsUsername: String): List<MapayBinding> = synchronized(lock) {
+        connection.prepareStatement(
+            "SELECT provider, social_uid, provider_nickname, myts_username, myts_email, myts_session, created_at, updated_at " +
+                "FROM mapay_bindings WHERE myts_username = ? ORDER BY updated_at DESC"
+        ).use { ps ->
+            ps.setString(1, mytsUsername)
+            ps.executeQuery().use { rs ->
+                buildList { while (rs.next()) add(rs.toMapayBinding()) }
+            }
+        }
+    }
+
+    private fun ResultSet.toMapayBinding(): MapayBinding = MapayBinding(
+        provider = getString("provider"),
+        socialUid = getString("social_uid"),
+        providerNickname = getString("provider_nickname"),
+        mytsUsername = getString("myts_username"),
+        mytsEmail = getString("myts_email"),
+        mytsSession = getBytes("myts_session") ?: ByteArray(0),
+        createdAt = getLong("created_at"),
+        updatedAt = getLong("updated_at"),
+    )
+
+    /** 以 (provider, social_uid) 为主键写入；重复绑定覆盖快照与 updated_at，保留 created_at。 */
+    fun upsertMapayBinding(
+        provider: String,
+        socialUid: String,
+        providerNickname: String?,
+        mytsUsername: String,
+        mytsEmail: String?,
+        encryptedSession: ByteArray,
+        now: Long = System.currentTimeMillis(),
+    ) = synchronized(lock) {
+        connection.prepareStatement(
+            """
+            INSERT INTO mapay_bindings
+              (provider, social_uid, provider_nickname, myts_username, myts_email, myts_session, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(provider, social_uid) DO UPDATE SET
+              provider_nickname = excluded.provider_nickname,
+              myts_username = excluded.myts_username,
+              myts_email = excluded.myts_email,
+              myts_session = excluded.myts_session,
+              updated_at = excluded.updated_at
+            """.trimIndent()
+        ).use { ps ->
+            ps.setString(1, provider)
+            ps.setString(2, socialUid)
+            if (providerNickname.isNullOrBlank()) ps.setNull(3, java.sql.Types.VARCHAR) else ps.setString(3, providerNickname)
+            ps.setString(4, mytsUsername)
+            if (mytsEmail == null) ps.setNull(5, java.sql.Types.VARCHAR) else ps.setString(5, mytsEmail)
+            ps.setBytes(6, encryptedSession)
+            ps.setLong(7, now)
+            ps.setLong(8, now)
+            ps.executeUpdate()
+        }
+    }
+
+    /** 删除当前 myTS 账号指定渠道（qq/wx/alipay）的全部绑定。 */
+    fun deleteMapayBindingsByMytsUsernameAndProvider(mytsUsername: String, provider: String): Int = synchronized(lock) {
+        connection.prepareStatement(
+            "DELETE FROM mapay_bindings WHERE myts_username = ? AND provider = ?"
+        ).use { ps ->
+            ps.setString(1, mytsUsername)
+            ps.setString(2, provider)
             ps.executeUpdate()
         }
     }
