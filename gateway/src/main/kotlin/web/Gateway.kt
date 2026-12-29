@@ -1403,13 +1403,33 @@ private suspend fun ApplicationCall.handleMapayCallback(
         }
     }
 
-    val row = if (store != null && state.isNotEmpty()) {
+    var row: AuthStore.StateRow? = null
+    var takeError: String? = null
+    if (store != null && state.isNotEmpty()) {
         try {
-            store.takeState(state)
-        } catch (_: Exception) {
-            null
+            row = store.takeState(state)
+        } catch (e: Exception) {
+            takeError = e.javaClass.simpleName
         }
-    } else null
+        if (row == null) {
+            val found = try {
+                store.findState(state)
+            } catch (_: Exception) {
+                null
+            }
+            if (found != null) {
+                row = found
+                try {
+                    store.deleteState(state)
+                } catch (_: Exception) {
+                    // 缓存会拦截短时间内的重复回调；残留行稍后由过期清理回收。
+                }
+                log.info("mapay state fallback: takeError=${takeError ?: "not_found"} prefix=${state.take(8)}")
+            } else if (takeError != null) {
+                log.info("mapay takeState failed: $takeError prefix=${state.take(8)}")
+            }
+        }
+    }
     if (row == null && store != null && mapay != null && state.length == 64) {
         val deadline = System.currentTimeMillis() + 2500
         while (System.currentTimeMillis() < deadline) {
