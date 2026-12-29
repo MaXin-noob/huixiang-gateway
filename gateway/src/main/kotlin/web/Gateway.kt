@@ -36,6 +36,7 @@ import io.ktor.websocket.readBytes
 import io.ktor.websocket.readText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -787,7 +788,7 @@ fun Application.gateway(
                 return@get
             }
             val state = AuthStore.newStateToken()
-            val expiresAt = System.currentTimeMillis() + AuthEnv.stateTtlSeconds() * 1000
+            val expiresAt = System.currentTimeMillis() + maxOf(AuthEnv.stateTtlSeconds(), 600L) * 1000
             try {
                 store.putState(state, "mapay_login", null, provider, expiresAt)
             } catch (e: Exception) {
@@ -831,7 +832,7 @@ fun Application.gateway(
                 return@get
             }
             val state = AuthStore.newStateToken()
-            val expiresAt = System.currentTimeMillis() + AuthEnv.stateTtlSeconds() * 1000
+            val expiresAt = System.currentTimeMillis() + maxOf(AuthEnv.stateTtlSeconds(), 600L) * 1000
             try {
                 store.putState(state, "mapay_bind", cookieId, provider, expiresAt)
             } catch (e: Exception) {
@@ -1247,6 +1248,37 @@ private fun filePath(raw: String?): String? {
 
 private data class GitHubCallbackResult(val result: String, val account: RememberedAccount? = null)
 
+private data class MapayCallbackOutcome(
+    val mode: String,
+    val provider: String,
+    val result: String,
+    val rememberedId: String? = null,
+    val expiresAt: Long,
+)
+
+/** 聚合登录回调结果短期缓存：微信扫码时手机端与 PC 端可能先后回调同一 state。 */
+private val mapayCallbackCache = ConcurrentHashMap<String, MapayCallbackOutcome>()
+
+private fun cacheMapayOutcome(state: String, outcome: MapayCallbackOutcome) {
+    val now = System.currentTimeMillis()
+    if (mapayCallbackCache.size > 512) {
+        mapayCallbackCache.entries.removeIf { it.value.expiresAt <= now }
+    }
+    mapayCallbackCache[state] = outcome
+}
+
+private suspend fun ApplicationCall.deliverMapayOutcome(outcome: MapayCallbackOutcome) {
+    val origin = AuthEnv.webAppOrigin()
+    if (outcome.mode == "mapay_bind") {
+        redirectTo("$origin/?mapay_bind=${outcome.result}&mapay_type=${outcome.provider}")
+        return
+    }
+    if (outcome.result == "ok" && outcome.rememberedId != null) {
+        response.header(HttpHeaders.SetCookie, accountCookie(this, outcome.rememberedId, RememberedAccounts.ttlSeconds))
+    }
+    redirectTo("$origin/?mapay_login=${outcome.result}&mapay_type=${outcome.provider}")
+}
+
 /** 302 跳转：Location 由调用方按固定来源拼装，不接受用户可控地址。 */
 private suspend fun ApplicationCall.redirectTo(url: String) {
     response.header(HttpHeaders.Location, url)
@@ -1348,6 +1380,19 @@ private suspend fun ApplicationCall.handleMapayCallback(
 ) {
     val origin = AuthEnv.webAppOrigin()
     val state = rawState?.trim().orEmpty()
+    val queryProvider = MapayAuth.normalizeProvider(request.queryParameters["type"])
+    val typeSuffix = queryProvider?.let { "&mapay_type=$it" }.orEmpty()
+
+    // 微信扫码：手机端和 PC 轮询页可能先后带同一 state 回调；短时复用第一次的结果（含 cookie id），
+    // 避免第二次因 state 已消费而误报登录失败。
+    if (state.isNotEmpty()) {
+        val cached = mapayCallbackCache[state]
+        if (cached != null && cached.expiresAt > System.currentTimeMillis()) {
+            deliverMapayOutcome(cached)
+            return
+        }
+    }
+
     val row = if (store != null && state.isNotEmpty()) {
         try {
             store.takeState(state)
@@ -1355,21 +1400,35 @@ private suspend fun ApplicationCall.handleMapayCallback(
             null
         }
     } else null
+    if (row == null && store != null && mapay != null && state.length == 64) {
+        val deadline = System.currentTimeMillis() + 2500
+        while (System.currentTimeMillis() < deadline) {
+            val cached = mapayCallbackCache[state]
+            if (cached != null && cached.expiresAt > System.currentTimeMillis()) {
+                deliverMapayOutcome(cached)
+                return
+            }
+            delay(50)
+        }
+    }
     val mode = row?.mode
     if (store == null || mapay == null || row == null || (mode != "mapay_login" && mode != "mapay_bind")) {
-        redirectTo("$origin/?mapay_login=error")
+        log.info("mapay callback rejected: state missing/expired${if (mode != null) " mode=$mode" else ""}")
+        redirectTo("$origin/?mapay_login=error$typeSuffix")
         return
     }
     val isBind = mode == "mapay_bind"
-    val provider = MapayAuth.normalizeProvider(row.redirectTo)
+    val provider = MapayAuth.normalizeProvider(row.redirectTo) ?: queryProvider
     if (provider == null) {
-        redirectTo("$origin/?mapay_login=error")
+        redirectTo("$origin/?mapay_login=error$typeSuffix")
         return
     }
-    val key = if (isBind) "mapay_bind" else "mapay_login"
     val code = request.queryParameters["code"]
     if (code.isNullOrBlank()) {
-        redirectTo("$origin/?$key=error&mapay_type=$provider")
+        log.info("mapay ${if (isBind) "bind" else "login"} callback missing code provider=$provider")
+        val cached = MapayCallbackOutcome(mode, provider, "error", expiresAt = System.currentTimeMillis() + 180_000)
+        cacheMapayOutcome(state, cached)
+        deliverMapayOutcome(cached)
         return
     }
     val outcome = try {
@@ -1407,22 +1466,23 @@ private suspend fun ApplicationCall.handleMapayCallback(
         log.info("mapay ${if (isBind) "bind" else "login"} callback failed: ${e.javaClass.simpleName}")
         GitHubCallbackResult("error")
     }
-    if (isBind) {
-        redirectTo("$origin/?mapay_bind=${outcome.result}&mapay_type=$provider")
-        return
-    }
-    if (outcome.result == "ok") {
+    var result = outcome.result
+    var rememberedId: String? = null
+    if (!isBind && result == "ok") {
         val saved = outcome.account
         val id = if (saved == null) null else RememberedAccounts.put(saved)
-        if (saved == null || id == null) {
-            redirectTo("$origin/?mapay_login=error&mapay_type=$provider")
-            return
-        }
-        response.header(HttpHeaders.SetCookie, accountCookie(this, id, RememberedAccounts.ttlSeconds))
-        redirectTo("$origin/?mapay_login=ok&mapay_type=$provider")
-    } else {
-        redirectTo("$origin/?mapay_login=${outcome.result}&mapay_type=$provider")
+        if (saved == null || id == null) result = "error" else rememberedId = id
     }
+    log.info("mapay ${if (isBind) "bind" else "login"} callback result=$result provider=$provider")
+    val cached = MapayCallbackOutcome(
+        mode = mode,
+        provider = provider,
+        result = result,
+        rememberedId = rememberedId,
+        expiresAt = System.currentTimeMillis() + 180_000,
+    )
+    cacheMapayOutcome(state, cached)
+    deliverMapayOutcome(cached)
 }
 
 /**
