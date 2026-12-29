@@ -379,6 +379,9 @@ class WebSession(
 
     fun accountRefresh() = account.refresh()
 
+    /** 当前已登录 myTS 账号名（用于 GitHub 绑定状态查询/解绑）；未登录返回 null。 */
+    fun accountUsername(): String? = account.signedInUsername()
+
     // ====== cloud chat (Matrix), signed-in accounts only ======
     fun cloudConnect() = cloudChat.connect()
     fun cloudDisconnect() = cloudChat.disconnect()
