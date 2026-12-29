@@ -44,6 +44,8 @@
 ### 💬 文字聊天与账号
 - 频道文字聊天与频道聊天历史；支持 myTeamSpeak 登录、云书签、好友与账号头像。
 - 在线好友可通过服务器私聊；离线好友支持云端聊天（Matrix）；游客与登录态分离。
+- 可选 GitHub OAuth 和 Mapay（QQ、微信、支付宝）。用户先登录 myTeamSpeak 完成绑定，之后可通过第三方账号恢复有效的 myTeamSpeak 会话。网关提供绑定状态查询和解绑接口。
+- 普通「记住登录」会话保存在进程内存中，网关重启后失效。第三方绑定另存于 SQLite，包含账号标识及加密的会话快照。自建时请按[部署手册](deploy/DEPLOY.md)配置持久化目录、密钥和回调地址。
 
 ### 📁 频道文件
 - 浏览、下载、上传、新建文件夹、改名、删除；文件保存在 TeamSpeak 服务器，官方客户端、安卓端与网页端看到同一批文件。
@@ -51,7 +53,7 @@
 
 ### 🖥️ 屏幕共享与网页直播
 - 屏幕共享信令、WebRTC 点对点观看与开播。
-- 可选 LiveKit 网页直播：主播只上行一路，由 SFU 分发给同频道观众；支持多人同时开播、按人选择观看。
+- 可选 LiveKit 或火山引擎 RTC 网页直播，单个网关实例只启用一家。主播只上行一路，由服务商分发给同频道观众。网关通过 `POST /rtc/token` 签发凭据、通过 `POST /rtc/state` 接收开播和停播通知。
 - 摄像头共享入口当前不提供。
 
 ### 🖼️ 服务器封面缓存
@@ -90,7 +92,7 @@
    ▼
 TeamSpeak 服务器
 
-浏览器 ──WebRTC──► LiveKit（可选，网页直播）
+浏览器 ──WebRTC──► LiveKit 或火山引擎 RTC（可选，网页直播）
 ```
 
 - **纯 Kotlin 协议栈**：`tsproto/` 不依赖 Android，JVM 网关与 Android 客户端可复用同一套 TeamSpeak 协议实现。
@@ -104,7 +106,8 @@ TeamSpeak 服务器
 | 语言 / 运行时 | Kotlin，JVM 17 目标 |
 | HTTP / WebSocket | Ktor 3.2.0 + Netty |
 | TeamSpeak 协议 | `tsproto`（纯 Kotlin，UDP，移植自 PocketTS） |
-| 媒体 / 语音 | 浏览器端 Opus 编解码、WebRTC；可选 LiveKit |
+| 媒体 / 语音 | 浏览器端 Opus 编解码、WebRTC；可选 LiveKit 或火山引擎 RTC |
+| 数据 | SQLite JDBC 保存第三方绑定和授权状态，频道历史与封面缓存使用文件目录 |
 | 测试与日志 | `kotlin.test` + JUnit Platform；Logback |
 | 构建与镜像 | Gradle Wrapper；JDK 构建、JRE 运行的多阶段 `Dockerfile` |
 
