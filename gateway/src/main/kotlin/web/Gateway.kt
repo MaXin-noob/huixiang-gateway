@@ -1583,7 +1583,7 @@ private fun onText(session: WebSession, text: String, ip: String, access: Access
             val host = (m["host"] as? String)?.trim().orEmpty()
             val port = (m["port"] as? Number)?.toInt() ?: 9987
             if (connectTargetRejected(host, port, access)) {
-                session.reject("这个服务器地址不被允许")
+                session.reject("这个服务器地址不被允许", (m["recovery"] as? Number)?.toLong())
                 return
             }
             session.connect(
@@ -1596,11 +1596,13 @@ private fun onText(session: WebSession, text: String, ip: String, access: Access
                 channelPassword = (m["channelPassword"] as? String).orEmpty(),
                 guest = m["guest"] == true,
                 cloudIdentityId = m["cloudIdentityId"] as? String,
+                recovery = (m["recovery"] as? Number)?.toLong(),
+                expectedUid = m["expectedUid"] as? String,
             )
         }
         "leave" -> session.leave()
         "ping" -> session.pong(m["v"])
-        "join" -> session.joinChannel((m["cid"] as? Number)?.toInt() ?: return, (m["password"] as? String).orEmpty())
+        "join" -> session.joinChannel((m["cid"] as? Number)?.toInt() ?: return, (m["password"] as? String).orEmpty(), (m["recovery"] as? Number)?.toLong())
         "say" -> session.sendMessage(
             (m["text"] as? String).orEmpty(),
             (m["channel"] as? Number)?.toInt() ?: 0,

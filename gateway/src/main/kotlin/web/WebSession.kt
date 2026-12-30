@@ -305,13 +305,24 @@ class WebSession(
 
     // ====== What the tab asks for ======
 
-    fun connect(host: String, port: Int, nickname: String, password: String, identityText: String?, channel: String = "", channelPassword: String = "", guest: Boolean = false, cloudIdentityId: String? = null) {
+    private var attempt: Long? = null
+    private var voiceUid: String? = null
+    private var disconnect: Map<String, Any?>? = null
+    private var joinError: String? = null
+
+    @Synchronized
+    fun connect(host: String, port: Int, nickname: String, password: String, identityText: String?, channel: String = "", channelPassword: String = "", guest: Boolean = false, cloudIdentityId: String? = null, recovery: Long? = null, expectedUid: String? = null) {
         if (closed) return
         // 游客登录：彻底按游客处理——先清掉本标签页可能已恢复的账号会话，
         // 下面连接时不携带任何账号身份证明，服务器只会看到未登录客户端。
         if (guest && account.voiceIdentity() != null) accountLogout()
         leave()
+        attempt = recovery
         val useAccountIdentity = !guest && account.hasAccountOrPending()
+        if (recovery != null && (expectedUid.isNullOrBlank() || (!useAccountIdentity && identityText.isNullOrBlank()))) {
+            fail("原身份不可用，请重新登录")
+            return
+        }
         val identity = try {
             if (useAccountIdentity) account.syncedIdentity(cloudIdentityId) ?: throw IllegalArgumentException("Account identity unavailable")
             else if (identityText.isNullOrBlank()) Identity.generate() else Identity.import(identityText)
@@ -320,6 +331,12 @@ class WebSession(
             fail(if (useAccountIdentity) "账号同步身份不可用；请检查同步状态，或选择一个账号同步身份。" else "身份数据无法读取，请重新生成")
             return
         }
+        if (recovery != null && expectedUid != identity.uid) {
+            fail("原身份不可用，请重新登录")
+            return
+        }
+        voiceUid = identity.uid
+        if (recovery != null) inputMuted = true
         this.nickname = nickname
         address = if (port == 9987) host else "$host:$port"
         serverKey = ChatHistory.serverKey(address) ?: address.lowercase()
@@ -335,7 +352,18 @@ class WebSession(
 
         // 游客：不携带账号身份证明，服务器只会当成未登录客户端。
         val myTsIdentity = if (guest) null else account.voiceIdentity()
-        val c = TsClient(this) { log("$address: $it") }
+        // A closed client may still drain callbacks on its executor.
+        lateinit var c: TsClient
+        c = TsClient(object : TsClient.Listener {
+            private fun current(block: WebSession.() -> Unit) = synchronized(this@WebSession) {
+                if (client === c) this@WebSession.block()
+            }
+            override fun onConnected(clientId: Int) = current { this.onConnected(clientId) }
+            override fun onCommand(cmd: Command) = current { this.onCommand(cmd) }
+            override fun onVoice(voice: TsClient.Voice) = current { this.onVoice(voice) }
+            override fun onPing(millis: Int) = current { this.onPing(millis) }
+            override fun onDisconnected(reason: String?) = current { this.onDisconnected(reason) }
+        }) { log("$address: $it") }
         owned?.close()
         owned = c
         client = c
@@ -415,7 +443,14 @@ class WebSession(
 
     fun accountRemoveAvatar(): String? = account.removeAvatar()
 
+    @Synchronized
     fun leave() {
+        disconnect = null
+        attempt = null
+        joinError = null
+        voiceUid = null
+        pendingChannelPassword = ""
+        channelPasswords.clear()
         // 收尾过程中任何一步抛异常（历史上是 FileTransfer.onDisconnected 在连接已断开时抛
         // "The connection closed"，栈经 leave()→close()→Gateway finally 冒出来），都不能让
         // 剩下的清理（phase 复位、字段清空）被跳过——否则会留下一个「端口还开着、会话却卡住」的假死会话。
@@ -435,16 +470,19 @@ class WebSession(
         dirty.set(true)
     }
 
-    fun joinChannel(channelId: Int, password: String = "") {
+    fun joinChannel(channelId: Int, password: String = "", recovery: Long? = null) {
+        if (recovery != null && recovery != attempt) return
         // 切频道等于离开这个房间：先把自己的网页直播停掉，免得别人还看到「直播中」。
         webLiveStop()
         val c = client ?: return
         val own = model.ownClientId
         if (own == 0) return
         // 频道密码不只用来进去：这个频道的文件区也要它，所以记下哈希，之后传文件时带上
-        if (password.isNotEmpty()) channelPasswords[channelId] = Crypto.hashPassword(password)
+        val hash = password.takeIf { it.isNotEmpty() }?.let { Crypto.hashPassword(it) }
+        if (hash != null) channelPasswords[channelId] = hash
         c.sendCommand(
-            Commands.build("clientmove", "clid" to own, "cid" to channelId, "cpw" to password.ifEmpty { null })
+            Commands.build("clientmove", "clid" to own, "cid" to channelId, "cpw" to hash,
+                "return_code" to recovery?.let { "recover-$it" })
         )
     }
 
@@ -755,7 +793,7 @@ class WebSession(
 
     /** One Opus frame from the browser's microphone: handed to the server as it is. */
     fun voice(codec: Int, opus: ByteArray) {
-        client?.sendVoice(codec, opus)
+        if (!inputMuted && phase == Phase.CONNECTED) client?.sendVoice(codec, opus)
     }
 
     fun voiceStop(codec: Int) {
@@ -1170,7 +1208,10 @@ class WebSession(
     }
 
     /** Refused before anything was opened (a disallowed address, say): the tab shows it like any other failure. */
-    fun reject(text: String) {
+    @Synchronized
+    fun reject(text: String, recovery: Long? = null) {
+        attempt = recovery
+        disconnect = null
         error = text
         phase = Phase.IDLE
         dirty.set(true)
@@ -1363,6 +1404,10 @@ class WebSession(
                 // 带 return_code 的是某一条命令的应答（文件传输、静默查询、频道管理），该由发命令的那一方处理：
                 // 空文件夹的 1281、没权限的 2568 都会这样回来，报到会话级就成了莫名其妙的红条
                 if (rc != null) {
+                    if (attempt != null && rc == "recover-$attempt" && id != null && id != "0") {
+                        joinError = channelFailure(id)
+                        dirty.set(true)
+                    }
                     val setting = pendingServerOps.remove(rc)
                     if (setting != null) {
                         setting.complete(ServerOpResult(id.orEmpty(), cmd["msg"].orEmpty(), cmd["extra_msg"]))
@@ -1427,15 +1472,18 @@ class WebSession(
 
     /** The tab's own round-trip probe: echo the token straight back so it can time the WebSocket hop. */
     fun pong(token: Any?) {
-        sink.text(Json.write(mapOf("t" to "pong", "v" to token)))
+        sink.text(Json.write(mapOf("t" to "pong", "v" to token, "recovery" to true)))
     }
 
     override fun onDisconnected(reason: String?) {
+        val ended = client ?: return
+        disconnect = disconnectInfo(ended.end, ended.refusal, attempt != null)
         phase = Phase.IDLE
         client = null
-        streams.reset()
+        runCatching { streams.reset() }
+        runCatching { webLiveStop() }
         failPendingServerOps("连接已断开")
-        ft?.onDisconnected()
+        runCatching { ft?.onDisconnected() }
         ft = null
         error = reason
         dirty.set(true)
@@ -1475,15 +1523,15 @@ class WebSession(
     private fun push() {
         val c = client
         if (c == null) {
-            sink.text(snapshotText())
+            synchronized(this) { if (client == null) sink.text(snapshotText()) }
             return
         }
         // On the connection's own thread: that is where the model is written.
         try {
-            c.post { sink.text(snapshotText()) }
+            c.post { synchronized(this) { if (client === c) sink.text(snapshotText()) } }
         } catch (e: java.util.concurrent.RejectedExecutionException) {
             // The connection was let go between reading the field and queueing: nothing to show anymore.
-            sink.text(snapshotText())
+            synchronized(this) { if (client == null) sink.text(snapshotText()) }
         }
     }
 
@@ -1491,6 +1539,10 @@ class WebSession(
         linkedMapOf(
             "t" to "state",
             "phase" to phase.name.lowercase(),
+            "recovery" to attempt,
+            "voiceUid" to voiceUid,
+            "disconnect" to disconnect,
+            "joinError" to joinError,
             "error" to error,
             "address" to address,
             "nickname" to nickname,
