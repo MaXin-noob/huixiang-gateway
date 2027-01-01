@@ -41,6 +41,7 @@ application {
 
 tasks.test {
     useJUnitPlatform()
+    testLogging { exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL }
     doFirst { systemProperty("gateway.test.classpath", sourceSets["test"].runtimeClasspath.asPath) }
 }
 

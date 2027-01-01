@@ -305,7 +305,14 @@ class DownloadNettyIntegrationTest {
         DownloadNettyFixture("isolated-test-token").use{it.health();assertTrue(!checkGatewayHealth(it.wsUri,"wrong",3000))}
     }
     @Test fun oneHundredDisconnectRounds() = DownloadNettyFixture().use { f ->
-        repeat(100){f.exerciseRound();if(it%10==0) f.health()}
+        repeat(100) { round ->
+            try {
+                f.exerciseRound()
+                if (round % 10 == 0) f.health()
+            } catch (error: Throwable) {
+                throw AssertionError("disconnect round ${round + 1}: sockets=${f.activeSockets.get()}, sessions=${f.activeSessions()}, listeners=${f.pendingListeners()}, opened=${f.openedSockets.get()}", error)
+            }
+        }
         f.health()
     }
 }
