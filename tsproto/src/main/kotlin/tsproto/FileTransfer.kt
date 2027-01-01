@@ -74,6 +74,8 @@ class FileTransfer internal constructor(
     private val waiters = CopyOnWriteArrayList<Waiter>()
     private val counter = AtomicInteger(0)
     private val slots = Semaphore(4) // a few at once, like WebTS
+    // File-list notifications are correlated by folder, not a unique request ID. One list at a time per TS connection.
+    private val listPermit = Semaphore(1, true)
     private val lifecycle = Any()
     private val activeDownloads = mutableSetOf<DownloadControl>()
     @Volatile private var disconnected = false
@@ -83,6 +85,7 @@ class FileTransfer internal constructor(
     /** Every command from the server (any thread). */
     fun onCommand(cmd: Command) {
         for (w in waiters) {
+            if (w.result.isDone) continue
             try {
                 val v = w.pick(cmd) ?: continue
                 w.result.complete(v)
@@ -143,28 +146,40 @@ class FileTransfer internal constructor(
      * [cpw] is the channel's password hashed, as when joining.
      */
     fun list(cid: Int, path: String, cpw: String = "", control: DownloadControl? = null): List<Entry> {
-        val rc = "ft-${nextId()}"
-        val found = ArrayList<Entry>()
-        var ours = false // the list's lines come in batches; the first says which folder it is
-        await(Commands.build("ftgetfilelist", "cid" to cid, "cpw" to cpw, "path" to path, "return_code" to rc), control) { c ->
-            when (c.name) {
-                "notifyfilelist" -> {
-                    val first = c.groups.firstOrNull()
-                    if (first?.get("cid") != null) ours = first["cid"] == "$cid" && first["path"] == path
-                    if (ours) for (g in c.groups) entry(g)?.let { found.add(it) }
-                    null
-                }
-                "notifyfilelistfinished" -> if (c["cid"] == "$cid" && c["path"] == path) true else null
-                else -> answer(c, rc)?.let { (id, msg) ->
-                    when (id) {
-                        0 -> null // the list itself ends with notifyfilelistfinished
-                        EMPTY -> true
-                        else -> throw Error(msg.ifEmpty { "refused" }, id)
+        // Concurrent lookups of the same directory must never consume each other's untagged reply.
+        while (true) {
+            control?.check()
+            if (disconnected) throw Cancelled(disconnected = true)
+            if (listPermit.tryAcquire(50, TimeUnit.MILLISECONDS)) break
+        }
+        try {
+            control?.check()
+            if (disconnected) throw Cancelled(disconnected = true)
+            val rc = "ft-${nextId()}"
+            val found = ArrayList<Entry>()
+            var ours = false // the list's lines come in batches; the first says which folder it is
+            await(Commands.build("ftgetfilelist", "cid" to cid, "cpw" to cpw, "path" to path, "return_code" to rc), control) { c ->
+                when (c.name) {
+                    "notifyfilelist" -> {
+                        val first = c.groups.firstOrNull()
+                        if (first?.get("cid") != null) ours = first["cid"] == "$cid" && first["path"] == path
+                        if (ours) for (g in c.groups) entry(g)?.let { found.add(it) }
+                        null
+                    }
+                    "notifyfilelistfinished" -> if (c["cid"] == "$cid" && c["path"] == path) true else null
+                    else -> answer(c, rc)?.let { (id, msg) ->
+                        when (id) {
+                            0 -> null // the list itself ends with notifyfilelistfinished
+                            EMPTY -> true
+                            else -> throw Error(msg.ifEmpty { "refused" }, id)
+                        }
                     }
                 }
             }
+            return found
+        } finally {
+            listPermit.release()
         }
-        return found
     }
 
     private fun entry(g: Map<String, String>): Entry? {
