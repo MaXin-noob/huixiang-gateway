@@ -26,8 +26,8 @@ ENV HOST=0.0.0.0
 ENV LOG_LEVEL=INFO
 
 EXPOSE 8080
-# 健康检查：连本机 /ws 走一遍鉴权握手（收到 {"t":"ready"} 才算健康）。
-# 纯端口探活会被「进程没崩但会话卡死」的假死状态骗过，这里用真实业务链路判断。
+# 健康检查：三次独立本机 /ws 鉴权与匹配业务 ping/pong；整轮限时 8 秒。
+# 能提高部分事件循环故障的检出概率；unhealthy 本身不会自动重启容器。
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
   CMD ["java", "-cp", "/app/lib/*", "web.HealthCheckKt"]
 

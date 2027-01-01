@@ -21,7 +21,6 @@ import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondFile
-import io.ktor.server.response.respondOutputStream
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
@@ -939,39 +938,12 @@ fun Application.gateway(
                 return@get
             }
 
-            val entry = try {
-                withContext(Dispatchers.IO) { session.findFile(cid, path) }
-            } catch (e: Exception) {
-                log.info("download $path of channel $cid failed: ${e.message}")
-                call.respond(HttpStatusCode.BadGateway, session.fileError(e))
+            val download = session.channelDownload(cid, path)
+            if (download == null) {
+                call.respond(HttpStatusCode.Unauthorized, "会话已结束，刷新页面再连一次")
                 return@get
             }
-            when {
-                entry == null -> {
-                    call.respond(HttpStatusCode.NotFound, "文件不存在")
-                    return@get
-                }
-                entry.folder -> {
-                    call.respond(HttpStatusCode.BadRequest, "这是个文件夹")
-                    return@get
-                }
-                entry.size > WebSession.MAX_FILE_BYTES -> {
-                    call.respond(HttpStatusCode.PayloadTooLarge, "文件太大")
-                    return@get
-                }
-            }
-
-            call.respondOutputStream(
-                contentType = io.ktor.http.ContentType.Application.OctetStream,
-                status = HttpStatusCode.OK,
-                // 说清楚总长，浏览器才能给出一个真进度；给错了它自己也会察觉（下载会断）
-                contentLength = entry.size,
-            ) {
-                val out = this
-                // 传输是阻塞的（先 ftinitdownload，再跟服务器开一条 TCP 把字节读回来），不能压在 Netty 的
-                // 事件循环上，否则一个下载就能让整个网关停摆
-                withContext(Dispatchers.IO) { session.downloadFile(cid, path, out, entry.size) }
-            }
+            respondChannelDownload(call, download, session::fileError)
         }
 
         /**

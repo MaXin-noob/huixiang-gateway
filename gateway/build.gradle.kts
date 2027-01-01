@@ -21,7 +21,7 @@ kotlin {
     }
 }
 
-val ktorVersion = "3.2.0"
+val ktorVersion = "3.2.3"
 
 dependencies {
     implementation("io.ktor:ktor-server-core:$ktorVersion")
@@ -41,4 +41,16 @@ application {
 
 tasks.test {
     useJUnitPlatform()
+    testLogging { exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL }
+    doFirst { systemProperty("gateway.test.classpath", sourceSets["test"].runtimeClasspath.asPath) }
+}
+
+tasks.register<JavaExec>("gatewayDownloadSoak") {
+    group = "verification"
+    description = "Explicit loopback file-download soak; not part of ordinary CI."
+    dependsOn(tasks.testClasses)
+    classpath = sourceSets["test"].runtimeClasspath
+    mainClass.set("web.GatewayDownloadSoak")
+    args(providers.gradleProperty("soakSeconds").orElse("3600").get())
+    maxHeapSize = "512m"
 }

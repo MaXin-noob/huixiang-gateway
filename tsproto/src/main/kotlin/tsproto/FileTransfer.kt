@@ -18,12 +18,45 @@ import java.util.concurrent.atomic.AtomicInteger
  *
  * The calls block, so they belong on a background thread (never the connection's). Feed every command to [onCommand].
  */
-class FileTransfer(
-    private val client: TsClient,
-    /** Where the bytes go: normally the server's own address, and the port it names unless [portOverride] is set. */
+class FileTransfer internal constructor(
+    private val sendCommand: (String) -> Unit,
+    private val serverAddress: () -> java.net.InetAddress?,
     private val portOverride: Int? = null,
+    private val downloadReadTimeoutMs: Int = TRANSFER_MS,
 ) {
+    constructor(client: TsClient, portOverride: Int? = null) : this(client::sendCommand, { client.serverAddress }, portOverride)
+
     class Error(message: String, val code: Int = 0) : Exception(message)
+    class DownloadFailure(val kind: String, val actual: Long? = null) : java.io.IOException(kind)
+
+    class Cancelled(val disconnected: Boolean = false) : Exception(if (disconnected) "The connection closed" else "Cancelled")
+
+    /** Each request owns its cancellation callbacks, never another download's socket. */
+    class DownloadControl {
+        private val lock = Any()
+        private val callbacks = mutableSetOf<() -> Unit>()
+        private var failure: Cancelled? = null
+
+        fun cancel(disconnected: Boolean = false) {
+            val pending = synchronized(lock) {
+                if (failure != null) return
+                failure = Cancelled(disconnected)
+                callbacks.toList().also { callbacks.clear() }
+            }
+            pending.forEach { runCatching { it() } }
+        }
+
+        fun check() { synchronized(lock) { failure }?.let { throw it } }
+        fun reason(): Cancelled? = synchronized(lock) { failure }
+
+        fun onCancel(action: () -> Unit): AutoCloseable {
+            val already = synchronized(lock) {
+                if (failure != null) true else { callbacks.add(action); false }
+            }
+            if (already) runCatching { action() }
+            return AutoCloseable { synchronized(lock) { callbacks.remove(action) } }
+        }
+    }
 
     companion object {
         const val FILE_EXISTS = 2050
@@ -41,12 +74,18 @@ class FileTransfer(
     private val waiters = CopyOnWriteArrayList<Waiter>()
     private val counter = AtomicInteger(0)
     private val slots = Semaphore(4) // a few at once, like WebTS
+    // File-list notifications are correlated by folder, not a unique request ID. One list at a time per TS connection.
+    private val listPermit = Semaphore(1, true)
+    private val lifecycle = Any()
+    private val activeDownloads = mutableSetOf<DownloadControl>()
+    @Volatile private var disconnected = false
 
     private fun nextId() = counter.updateAndGet { (it % 65535) + 1 }
 
     /** Every command from the server (any thread). */
     fun onCommand(cmd: Command) {
         for (w in waiters) {
+            if (w.result.isDone) continue
             try {
                 val v = w.pick(cmd) ?: continue
                 w.result.complete(v)
@@ -57,21 +96,38 @@ class FileTransfer(
     }
 
     fun onDisconnected() {
-        for (w in waiters) w.result.completeExceptionally(Error("The connection closed"))
+        val (pending, downloads) = synchronized(lifecycle) {
+            disconnected = true
+            waiters.toList() to activeDownloads.toList()
+        }
+        downloads.forEach { it.cancel(disconnected = true) }
+        pending.forEach { it.result.completeExceptionally(Error("The connection closed")) }
     }
 
     @Suppress("UNCHECKED_CAST")
-    private fun <T> await(command: String, pick: (Command) -> T?): T {
+    private fun <T> await(command: String, control: DownloadControl? = null, pick: (Command) -> T?): T {
         val w = Waiter(pick, CompletableFuture())
-        waiters.add(w)
+        synchronized(lifecycle) {
+            if (disconnected) throw Cancelled(disconnected = true)
+            waiters.add(w)
+        }
+        val registration = control?.onCancel { w.result.completeExceptionally(control.reason()!!) }
         try {
-            client.sendCommand(command)
+            control?.check()
+            if (disconnected) throw Cancelled(disconnected = true)
+            sendCommand(command)
             return w.result.get(ANSWER_MS, TimeUnit.MILLISECONDS) as T
         } catch (e: TimeoutException) {
+            if (control != null) throw java.net.SocketTimeoutException("TeamSpeak didn't answer")
             throw Error("TeamSpeak didn't answer")
         } catch (e: ExecutionException) {
-            throw (e.cause as? Error) ?: Error(e.cause?.message ?: "failed")
+            val cause = e.cause
+            if (cause is Cancelled) throw cause
+            control?.check()
+            if (disconnected && control != null) throw Cancelled(disconnected = true)
+            throw (cause as? Error) ?: Error(cause?.message ?: "failed")
         } finally {
+            registration?.close()
             waiters.remove(w)
         }
     }
@@ -82,43 +138,56 @@ class FileTransfer(
     }
 
     /** A file or folder in a channel's files; [time] in milliseconds (0 when the server gave none). */
-    data class Entry(val name: String, val folder: Boolean, val size: Long, val time: Long)
+    data class Entry(val name: String, val folder: Boolean, val size: Long, val time: Long, val sizeValid: Boolean = true)
 
     /**
      * What's in a folder of channel [cid]'s files ([path] "/" for the top). An empty folder is an empty list (the server
      * says "empty result set"); a missing one, a wrong password or no permission is an [Error] with the server's code.
      * [cpw] is the channel's password hashed, as when joining.
      */
-    fun list(cid: Int, path: String, cpw: String = ""): List<Entry> {
-        val rc = "ft-${nextId()}"
-        val found = ArrayList<Entry>()
-        var ours = false // the list's lines come in batches; the first says which folder it is
-        await(Commands.build("ftgetfilelist", "cid" to cid, "cpw" to cpw, "path" to path, "return_code" to rc)) { c ->
-            when (c.name) {
-                "notifyfilelist" -> {
-                    val first = c.groups.firstOrNull()
-                    if (first?.get("cid") != null) ours = first["cid"] == "$cid" && first["path"] == path
-                    if (ours) for (g in c.groups) entry(g)?.let { found.add(it) }
-                    null
-                }
-                "notifyfilelistfinished" -> if (c["cid"] == "$cid" && c["path"] == path) true else null
-                else -> answer(c, rc)?.let { (id, msg) ->
-                    when (id) {
-                        0 -> null // the list itself ends with notifyfilelistfinished
-                        EMPTY -> true
-                        else -> throw Error(msg.ifEmpty { "refused" }, id)
+    fun list(cid: Int, path: String, cpw: String = "", control: DownloadControl? = null): List<Entry> {
+        // Concurrent lookups of the same directory must never consume each other's untagged reply.
+        while (true) {
+            control?.check()
+            if (disconnected) throw Cancelled(disconnected = true)
+            if (listPermit.tryAcquire(50, TimeUnit.MILLISECONDS)) break
+        }
+        try {
+            control?.check()
+            if (disconnected) throw Cancelled(disconnected = true)
+            val rc = "ft-${nextId()}"
+            val found = ArrayList<Entry>()
+            var ours = false // the list's lines come in batches; the first says which folder it is
+            await(Commands.build("ftgetfilelist", "cid" to cid, "cpw" to cpw, "path" to path, "return_code" to rc), control) { c ->
+                when (c.name) {
+                    "notifyfilelist" -> {
+                        val first = c.groups.firstOrNull()
+                        if (first?.get("cid") != null) ours = first["cid"] == "$cid" && first["path"] == path
+                        if (ours) for (g in c.groups) entry(g)?.let { found.add(it) }
+                        null
+                    }
+                    "notifyfilelistfinished" -> if (c["cid"] == "$cid" && c["path"] == path) true else null
+                    else -> answer(c, rc)?.let { (id, msg) ->
+                        when (id) {
+                            0 -> null // the list itself ends with notifyfilelistfinished
+                            EMPTY -> true
+                            else -> throw Error(msg.ifEmpty { "refused" }, id)
+                        }
                     }
                 }
             }
+            return found
+        } finally {
+            listPermit.release()
         }
-        return found
     }
 
     private fun entry(g: Map<String, String>): Entry? {
         val name = g["name"]?.takeIf { it.isNotEmpty() } ?: return null
         // TeamSpeak 6 gives milliseconds, TeamSpeak 3 seconds
         val time = g["datetime"]?.toLongOrNull()?.let { if (it > 100_000_000_000L) it else it * 1000 } ?: 0
-        return Entry(name, folder = g["type"] == "0", size = g["size"]?.toLongOrNull() ?: 0, time = time)
+        val size = g["size"]?.toLongOrNull()
+        return Entry(name, folder = g["type"] == "0", size = size ?: 0, time = time, sizeValid = size != null && size >= 0)
     }
 
     /** A folder in a channel's files ("/PocketTS"); one that already exists is fine. */
@@ -128,20 +197,21 @@ class FileTransfer(
         if (id != 0 && id != FILE_EXISTS) throw Error(msg.ifEmpty { "refused" }, id)
     }
 
-    private class Start(val serverftfid: String, val key: String, val port: Int, val size: Long)
+    private class Start(val serverftfid: String, val key: String, val port: Int, val size: Long, val sizeValid: Boolean)
 
-    private fun start(command: String, params: List<Pair<String, Any?>>, started: String): Start {
+    private fun start(command: String, params: List<Pair<String, Any?>>, started: String, control: DownloadControl? = null): Start {
         val ftid = nextId()
         val rc = "ft-${nextId()}"
         val cmd = Commands.build(command, *(listOf("clientftfid" to ftid) + params + ("return_code" to rc)).toTypedArray())
-        return await(cmd) { c ->
+        return await(cmd, control) { c ->
             val p = c.params
             when {
                 c.name == started && p["clientftfid"]?.toIntOrNull() == ftid -> {
                     val port = p["port"]?.toIntOrNull() ?: 0
                     val key = p["ftkey"].orEmpty()
                     if (key.isEmpty() || port !in 1..65535) throw Error("TeamSpeak gave no transfer address")
-                    Start(p["serverftfid"].orEmpty(), key, port, p["size"]?.toLongOrNull() ?: 0)
+                    val size = p["size"]?.toLongOrNull()
+                    Start(p["serverftfid"].orEmpty(), key, port, size ?: 0, size != null && size >= 0)
                 }
                 c.name == "notifystatusfiletransfer" && p["clientftfid"]?.toIntOrNull() == ftid ->
                     throw Error(p["msg"].orEmpty().ifEmpty { "refused" }, p["status"]?.toIntOrNull() ?: 0)
@@ -151,7 +221,7 @@ class FileTransfer(
     }
 
     private fun socket(port: Int): Socket {
-        val host = client.serverAddress ?: throw Error("Not connected")
+        val host = serverAddress() ?: throw Error("Not connected")
         return Socket().apply {
             connect(InetSocketAddress(host, portOverride ?: port), 10_000)
             soTimeout = TRANSFER_MS
@@ -165,7 +235,11 @@ class FileTransfer(
         return out.toByteArray()
     }
 
-    class Cancelled : Exception("Cancelled")
+    fun download(cid: Int, name: String, maxBytes: Long, cpw: String, expectedSize: Long, control: DownloadControl, progress: (Long, Long) -> Unit = { _, _ -> }): ByteArray {
+        val out = ByteArrayOutputStream(expectedSize.coerceIn(0, 65536).toInt())
+        download(cid, name, out, cpw, maxBytes, expectedSize = expectedSize, control = control, progress = progress)
+        return out.toByteArray()
+    }
 
     /**
      * Downloads [name] (a full path) from channel [cid]'s files into [out] as it comes, telling [progress] the bytes so
@@ -175,39 +249,78 @@ class FileTransfer(
     fun download(
         cid: Int, name: String, out: java.io.OutputStream, cpw: String = "", maxBytes: Long = Long.MAX_VALUE,
         progress: (done: Long, size: Long) -> Unit = { _, _ -> }, cancelled: () -> Boolean = { false },
+    ): Long = download(cid, name, out, cpw, maxBytes, expectedSize = null, control = DownloadControl(), progress = progress, cancelled = cancelled)
+
+    fun download(
+        cid: Int, name: String, out: java.io.OutputStream, cpw: String = "", maxBytes: Long = Long.MAX_VALUE,
+        expectedSize: Long? = null, control: DownloadControl,
+        progress: (done: Long, size: Long) -> Unit = { _, _ -> }, cancelled: () -> Boolean = { false },
     ): Long {
-        slots.acquire()
+        synchronized(lifecycle) {
+            if (disconnected) throw Cancelled(disconnected = true)
+            activeDownloads.add(control)
+        }
+        var acquired = false
+        var started: Start? = null
+        var completed = false
         try {
-            val s = start("ftinitdownload", listOf("name" to name, "cid" to cid, "cpw" to cpw, "seekpos" to 0), "notifystartdownload")
-            fun stop() {
-                if (s.serverftfid.isNotEmpty()) client.sendCommand(Commands.build("ftstop", "serverftfid" to s.serverftfid, "delete" to 0))
+            fun checkCancelled() {
+                control.check()
+                if (cancelled()) throw Cancelled()
             }
-            if (s.size > maxBytes) {
-                stop()
-                throw Error("The file is too big")
+            while (!acquired) {
+                checkCancelled()
+                acquired = slots.tryAcquire(100, TimeUnit.MILLISECONDS)
             }
-            if (s.size == 0L) return 0
-            socket(s.port).use { sock ->
-                sock.getOutputStream().apply { write(s.key.toByteArray(Charsets.US_ASCII)); flush() }
-                val input = sock.getInputStream()
-                val buf = ByteArray(65536)
-                var done = 0L
-                progress(0, s.size)
-                while (done < s.size) {
-                    if (cancelled()) {
-                        stop()
-                        throw Cancelled()
+            checkCancelled()
+            val s = start("ftinitdownload", listOf("name" to name, "cid" to cid, "cpw" to cpw, "seekpos" to 0), "notifystartdownload", control)
+            started = s
+            checkCancelled()
+            if (expectedSize != null && (!s.sizeValid || s.size != expectedSize)) throw DownloadFailure("size_changed", s.size.takeIf { s.sizeValid })
+            if (s.size > maxBytes) throw DownloadFailure("size_limit", s.size)
+            if (s.size == 0L) { completed = true; return 0 }
+            val host = serverAddress() ?: throw Cancelled(disconnected = true)
+            Socket().use { sock ->
+                // Register before connect; closing from another thread also wakes a blocked read.
+                control.onCancel { sock.close() }.use {
+                    checkCancelled()
+                    try {
+                        sock.connect(InetSocketAddress(host, portOverride ?: s.port), 10_000)
+                    } catch (e: java.io.IOException) {
+                        control.check()
+                        throw DownloadFailure("connect_failed").also { it.initCause(e) }
                     }
-                    val n = input.read(buf, 0, minOf(buf.size.toLong(), s.size - done).toInt())
-                    if (n < 0) throw Error("The download connection closed early")
-                    out.write(buf, 0, n)
-                    done += n
-                    progress(done, s.size)
+                    sock.soTimeout = downloadReadTimeoutMs
+                    sock.getOutputStream().apply { write(s.key.toByteArray(Charsets.US_ASCII)); flush() }
+                    val input = sock.getInputStream()
+                    val buf = ByteArray(65536)
+                    var done = 0L
+                    progress(0, s.size)
+                    while (done < s.size) {
+                        checkCancelled()
+                        val n = input.read(buf, 0, minOf(buf.size.toLong(), s.size - done).toInt())
+                        if (n <= 0) throw DownloadFailure("early_eof", done)
+                        checkCancelled()
+                        try { out.write(buf, 0, n) } catch (e: java.io.IOException) { throw DownloadFailure("http_write", done).also { it.initCause(e) } }
+                        done += n
+                        progress(done, s.size)
+                    }
+                    checkCancelled()
+                    completed = true
+                    return done
                 }
-                return s.size
             }
+        } catch (e: Exception) {
+            control.check()
+            throw e
         } finally {
-            slots.release()
+            if (!completed && !disconnected) {
+                started?.serverftfid?.takeIf { it.isNotEmpty() }?.let { id ->
+                    runCatching { sendCommand(Commands.build("ftstop", "serverftfid" to id, "delete" to 0)) }
+                }
+            }
+            if (acquired) slots.release()
+            synchronized(lifecycle) { activeDownloads.remove(control) }
         }
     }
 
@@ -239,7 +352,7 @@ class FileTransfer(
                 progress(0, size)
                 while (done < size) {
                     if (cancelled()) {
-                        if (s.serverftfid.isNotEmpty()) client.sendCommand(Commands.build("ftstop", "serverftfid" to s.serverftfid, "delete" to 1))
+                        if (s.serverftfid.isNotEmpty()) sendCommand(Commands.build("ftstop", "serverftfid" to s.serverftfid, "delete" to 1))
                         throw Cancelled()
                     }
                     val n = input.read(buf, 0, minOf(buf.size.toLong(), size - done).toInt())
