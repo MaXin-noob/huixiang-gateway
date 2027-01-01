@@ -6,7 +6,7 @@
 
 [![GitHub](https://img.shields.io/badge/GitHub-huixiang--gateway-181717?logo=github&logoColor=white)](https://github.com/MaXin-noob/huixiang-gateway)
 [![Kotlin](https://img.shields.io/badge/Kotlin-JVM%2017-7F52FF?logo=kotlin&logoColor=white)](https://kotlinlang.org/)
-[![Ktor](https://img.shields.io/badge/Ktor-3.2.0-087CFA?logo=ktor&logoColor=white)](https://ktor.io/)
+[![Ktor](https://img.shields.io/badge/Ktor-3.2.3-087CFA?logo=ktor&logoColor=white)](https://ktor.io/)
 [![License](https://img.shields.io/badge/License-MIT%20%2F%20GPL--3.0-blue.svg)](LICENSE)
 
 </div>
@@ -104,7 +104,7 @@ TeamSpeak 服务器
 | 层面 | 使用 |
 | --- | --- |
 | 语言 / 运行时 | Kotlin，JVM 17 目标 |
-| HTTP / WebSocket | Ktor 3.2.0 + Netty |
+| HTTP / WebSocket | Ktor 3.2.3 + Netty |
 | TeamSpeak 协议 | `tsproto`（纯 Kotlin，UDP，移植自 PocketTS） |
 | 媒体 / 语音 | 浏览器端 Opus 编解码、WebRTC；可选 LiveKit 或火山引擎 RTC |
 | 数据 | SQLite JDBC 保存第三方绑定和授权状态，频道历史与封面缓存使用文件目录 |

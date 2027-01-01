@@ -1046,21 +1046,25 @@ class WebSession(
         }
     }
 
-    /** 下行：把频道 [cid] 的 [path] 写进 [out]，超过 [maxBytes] 的一开始就拒掉。阻塞。 */
-    fun downloadFile(cid: Int, path: String, out: OutputStream, maxBytes: Long) {
-        val f = ft ?: throw FileTransfer.Error("还没连上服务器")
-        f.download(cid, path, out, filePassword(cid), maxBytes)
-    }
+    /** Pin the transfer instance for both directory lookup and download, including a concurrent reconnect. */
+    @Synchronized fun channelDownload(cid: Int, path: String): ChannelDownload? =
+        ft?.let { ChannelDownload(it, cid, path, filePassword(cid)) }
 
-    /**
-     * 下载前先看一眼这一层：`respondOutputStream` 一旦开了头，200 就已经发出去了，之后才发现文件不存在的话
-     * 浏览器只能看到一个莫名其妙的截断下载。多一次列目录往返，换来一句说得清的错误和一个准确的 404。
-     */
-    fun findFile(cid: Int, path: String): FileTransfer.Entry? {
-        val f = ft ?: throw FileTransfer.Error("还没连上服务器")
-        val parent = path.substringBeforeLast('/', "").ifEmpty { "/" }
-        val name = path.substringAfterLast('/')
-        return f.list(cid, parent, filePassword(cid)).firstOrNull { it.name == name }
+    class ChannelDownload internal constructor(
+        private val transfer: FileTransfer, private val cid: Int, private val path: String, private val password: String,
+    ) {
+        fun find(control: FileTransfer.DownloadControl): FileTransfer.Entry? {
+            val parent = path.substringBeforeLast('/', "").ifEmpty { "/" }
+            val name = path.substringAfterLast('/')
+            return transfer.list(cid, parent, password, control).firstOrNull { it.name == name }
+        }
+
+        fun readSmall(size: Long, control: FileTransfer.DownloadControl, progress: (Long) -> Unit): ByteArray =
+            transfer.download(cid, path, SMALL_DOWNLOAD_BYTES, password, size, control) { done, _ -> progress(done) }
+
+        fun writeLarge(out: OutputStream, size: Long, control: FileTransfer.DownloadControl, progress: (Long) -> Unit): Long =
+            transfer.download(cid, path, out, password, MAX_FILE_BYTES, expectedSize = size, control = control,
+                progress = { done, _ -> progress(done) })
     }
 
     /** 上传：把 [input] 的 [size] 字节写成频道 [cid] 的 [path]（完整路径）。[overwrite] 为 false 时同名文件会被拒。阻塞。 */
