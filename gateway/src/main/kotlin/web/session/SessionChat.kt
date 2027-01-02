@@ -14,10 +14,10 @@ internal fun WebSession.sendMessageImpl(text: String, channelId: Int, clientId: 
 }
 
 internal fun WebSession.requestHistoryImpl(channel: Int, before: Long, limit: Int) {
-    val server = serverKey
-    if (channel <= 0 || server.isEmpty()) return
+    val (lease, server) = synchronized(this) { connectionLease() to serverKey }
+    if (channel <= 0 || server.isEmpty() || !isCurrent(lease)) return
     val page = history.page(server, channel, before, limit)
-    sink.text(
+    commitCurrent(lease) { sink.text(
         Json.write(
             mapOf(
                 "t" to "history",
@@ -34,7 +34,7 @@ internal fun WebSession.requestHistoryImpl(channel: Int, before: Long, limit: In
                 "more" to page.more,
             )
         )
-    )
+    ) }
 }
 
 internal fun WebSession.handleChatEvent(cmd: Command) {

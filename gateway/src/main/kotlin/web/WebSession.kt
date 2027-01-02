@@ -213,6 +213,9 @@ class WebSession(
      * Screen and camera streams: the talking part of them only. The pictures are WebRTC, straight between the tab
      * and the other end; this just carries the commands and session descriptions, and mends the latter.
      */
+    internal val liveRoomState = SessionLiveRoom()
+    internal var liveRegistration: Pair<String, LiveKit.Publisher>? = null
+
     internal val streams = StreamBridge(
         sendCommand = { cmd -> client?.sendCommand(cmd) },
         push = { json -> sink.text(json) },
@@ -244,6 +247,8 @@ class WebSession(
 
     /** The gfx address the current [banner] belongs to: when the server changes it, the cache goes stale. */
     @Volatile internal var lastBannerUrl: String? = null
+    private var bannerRevision = 0L
+    private var bannerControl: FileTransfer.DownloadControl? = null
 
     /**
      * The last [TsClient] this session made. Kept apart from [client] because a connection that ends by itself
@@ -440,6 +445,39 @@ class WebSession(
         return true
     }
 
+    internal data class BannerRequest(val lease: SessionLifecycle.Lease, val revision: Long, val url: String, val control: FileTransfer.DownloadControl)
+
+    @Synchronized
+    internal fun beginBannerRequest(url: String): BannerRequest {
+        lifecycle.release("replace-banner") { bannerControl?.cancel() }
+        bannerPool.queue.clear()
+        lastBannerUrl = url
+        banner = null
+        currentBannerKey = null
+        dirty.set(true)
+        val control = FileTransfer.DownloadControl()
+        bannerControl = control
+        return BannerRequest(connectionLease(), ++bannerRevision, url, control)
+    }
+
+    @Synchronized
+    internal fun isCurrentBanner(request: BannerRequest): Boolean =
+        isCurrent(request.lease) && bannerRevision == request.revision && lastBannerUrl == request.url
+
+    @Synchronized
+    internal fun commitBanner(request: BannerRequest, bytes: ByteArray, type: String, key: String, publish: Boolean = false): Boolean {
+        if (!isCurrentBanner(request)) {
+            lifecycle.staleResults.incrementAndGet()
+            return false
+        }
+        if (publish) SessionBannerCache.rememberMemory(key, bytes, type)
+        banner = bytes
+        bannerType = type
+        currentBannerKey = key
+        dirty.set(true)
+        return true
+    }
+
     @Synchronized
     fun leave() {
         releaseConnection(abnormal = false, reason = null)
@@ -460,6 +498,7 @@ class WebSession(
         }
         lifecycle.invalidate()
         lifecycle.release("live") { webLiveStop() }
+        liveRoomState.update(null)
         lifecycle.release("streams") { streams.reset() }
         lifecycle.release("voice-queue") { sink.resetVoice() }
         client = null
@@ -475,6 +514,9 @@ class WebSession(
         ownEnterLogged = false
         listPool.queue.clear()
         bannerPool.queue.clear()
+        lifecycle.release("banner-cancel") { bannerControl?.cancel(disconnected = true) }
+        bannerControl = null
+        bannerRevision++
         synchronized(avatarCache) { avatarCache.clear(); avatarCacheBytes = 0L }
         banner = null
         currentBannerKey = null
@@ -487,9 +529,11 @@ class WebSession(
         lifecycle.releaseConnection(c, transfer)
     }
 
+    @Synchronized
     fun joinChannel(channelId: Int, password: String = "", recovery: Long? = null) = joinChannelImpl(channelId, password, recovery)
 
     /** A channel (targetmode 2) or a person (1): the same text the app sends. */
+    @Synchronized
     fun sendMessage(text: String, channelId: Int, clientId: Int) = sendMessageImpl(text, channelId, clientId)
 
     /**
@@ -501,9 +545,11 @@ class WebSession(
      */
     fun requestHistory(channel: Int, before: Long, limit: Int) = requestHistoryImpl(channel, before, limit)
 
+    @Synchronized
     fun rename(name: String) = renameImpl(name)
 
     /** 页面打开「服务器事件」面板时，补一份本会话已经看到的事件（实时事件另外单独推送）。 */
+    @Synchronized
     fun requestServerEvents() = requestServerEventsImpl()
 
     /**
@@ -511,26 +557,32 @@ class WebSession(
      * 只把服务器愿意公开的字段回给前端。
      * 用 return_code=person-<clid> 认这一条应答；服务器拒绝时不会带这个 return_code，前端就只看本地快照。
      */
+    @Synchronized
     fun personDetails(clid: Int) = personDetailsImpl(clid)
 
     /**
      * 戳一戳：给某个在线成员发一条 clientpoke。不要求自定义文案（[text] 为空时用一句默认的「戳了你一下」）。
      * 成功/失败按频道管理的同一套 op 回执（chanOp）回到页面，前端弹「戳一戳成功 / 失败：原因」。
      */
+    @Synchronized
     fun poke(clid: Int, text: String = "") = pokeImpl(clid, text)
 
+    @Synchronized
     fun setInputMuted(muted: Boolean) = setInputMutedImpl(muted)
 
+    @Synchronized
     fun setOutputMuted(muted: Boolean) = setOutputMutedImpl(muted)
 
     /**
      * 设置 / 取消暂离（含离开留言）。服务器确认后会用 notifyclientupdated 把 client_away
      * 推回来，模型更新后随快照带到前端；前端不本地记状态，一切以服务器为准。
      */
+    @Synchronized
     fun setAway(away: Boolean, message: String) = setAwayImpl(away, message)
 
     // ====== 频道管理：建 / 删 / 改 / 踢 / 封（权限由服务器判定，失败以中文回到页面） ======
 
+    @Synchronized
     fun createChannel(
         name: String,
         description: String,
@@ -545,6 +597,7 @@ class WebSession(
         iconId: Long?,
     ) = createChannelImpl(name, description, kind, password, newPassword, codec, quality, maxClients, parent, after, iconId)
 
+    @Synchronized
     fun editChannel(
         cid: Int,
         name: String?,
@@ -560,10 +613,13 @@ class WebSession(
         iconId: Long?,
     ) = editChannelImpl(cid, name, description, kind, password, newPassword, codec, quality, maxClients, parent, after, iconId)
 
+    @Synchronized
     fun deleteChannel(cid: Int) = deleteChannelImpl(cid)
 
+    @Synchronized
     fun kickClient(clid: Int, fromChannel: Boolean, reason: String) = kickClientImpl(clid, fromChannel, reason)
 
+    @Synchronized
     fun banClient(clid: Int, seconds: Int, reason: String) = banClientImpl(clid, seconds, reason)
 
     /** One Opus frame from the browser's microphone: handed to the server as it is. */
@@ -578,19 +634,26 @@ class WebSession(
     // ====== Streams: the talking part (the pictures go straight between the two ends) ======
 
     /** Start sharing: 1 camera, 2 screen, with the tab's own capture. */
+    @Synchronized
     fun streamShare(kind: Int, name: String, audio: Boolean) = streams.share(kind, name, audio)
 
+    @Synchronized
     fun streamStop() = streams.stopShare()
 
     /** Watch [streamer]: the stream id is asked from the server first, the join follows it. */
+    @Synchronized
     fun streamWatch(streamer: Int) = streams.watch(streamer)
 
+    @Synchronized
     fun streamUnwatch() = streams.unwatch()
 
+    @Synchronized
     fun streamShareOffer(viewer: Int, sdp: String) = streams.shareOffer(viewer, sdp)
 
+    @Synchronized
     fun streamAnswer(streamer: Int, sdp: String) = streams.answer(streamer, sdp)
 
+    @Synchronized
     fun streamCandidate(to: Int, candidate: String, mid: String?, mLine: Int?) = streams.candidate(to, candidate, mid, mLine)
 
     // ====== Files: the channel's own file area, which lives on the TeamSpeak server ======
@@ -621,15 +684,18 @@ class WebSession(
     internal fun liveRoomKey(): String? = liveRoomKeyImpl()
 
     /** 给同一房间的其他网页写一条事件；线程安全（sink 是 Channel）。 */
-    internal fun liveEmit(json: String) = liveEmitImpl(json)
+    internal fun liveEmit(room: String, json: String) = liveEmitImpl(room, json)
 
     /** 页面要一个进房 token；publish=true 是主播，false 是观众。厂商由 LiveProvider 决定。 */
+    @Synchronized
     fun liveToken(publish: Boolean): LiveKit.TokenResult = liveTokenImpl(publish)
 
     /** 主播开始推流：登记并广播给同频道。返回 null 表示成功。 */
+    @Synchronized
     fun webLiveStart(): String? = webLiveStartImpl()
 
     /** 主播停止推流（或切频道/掉线）：撤销登记并广播。 */
+    @Synchronized
     fun webLiveStop() = webLiveStopImpl()
 
     /**

@@ -42,12 +42,12 @@ internal fun WebSession.setOutputMutedImpl(muted: Boolean) {
 
 internal fun WebSession.setAwayImpl(away: Boolean, message: String) {
     val c = client ?: return
-    c.post {
-        if (c.state != TsClient.State.CONNECTED) return@post
+    c.post { commitClient(c) {
+        if (c.state != TsClient.State.CONNECTED) return@commitClient
         c.sendCommand(
             Commands.build("clientupdate", "client_away" to away, "client_away_message" to message)
         )
-    }
+    } }
     dirty.set(true)
 }
 
@@ -91,10 +91,10 @@ internal fun WebSession.banClientImpl(clid: Int, seconds: Int, reason: String) {
 
 internal fun WebSession.syncMutes() {
     val c = client ?: return
-    c.post {
-        if (c.state != TsClient.State.CONNECTED) return@post
+    c.post { commitClient(c) {
+        if (c.state != TsClient.State.CONNECTED) return@commitClient
         c.sendCommand(
             Commands.build("clientupdate", "client_input_muted" to inputMuted, "client_output_muted" to outputMuted)
         )
-    }
+    } }
 }

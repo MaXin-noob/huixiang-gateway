@@ -19,62 +19,74 @@ internal fun WebSession.updateServerBannerImpl(bytes: ByteArray, type: Pictures.
     if (type == Pictures.Type.SVG) throw ServerSettingError("服务器封面只支持 PNG、JPEG、WebP 或 GIF")
     if (bytes.isEmpty()) throw ServerSettingError("封面图片为空")
     if (bytes.size > MAX_SERVER_BANNER_BYTES) throw ServerSettingError("封面图片不能超过 5MB")
-    val c = client
-    if (c == null || c.state != TsClient.State.CONNECTED || phase != Phase.CONNECTED) {
+    val lease = connectionLease()
+    val c = lease.client
+    if (c == null || !isCurrent(lease) || c.state != TsClient.State.CONNECTED || phase != Phase.CONNECTED) {
         throw ServerSettingError("还没有连上服务器")
     }
-    val transfer = ft ?: throw ServerSettingError("还没有连上服务器")
-    val target = currentBannerTarget(c)
+    val transfer = lease.transfer ?: throw ServerSettingError("还没有连上服务器")
+    val (target, previousUrl) = currentBannerTarget(lease)
+    val password = synchronized(this) {
+        if (!isCurrent(lease)) throw ServerSettingError("连接已断开")
+        filePassword(target.cid)
+    }
     val name = serverBannerFileName(type)
     val path = serverBannerPath(target.folder, name)
     try {
-        transfer.upload(target.cid, path, bytes, filePassword(target.cid), false)
+        transfer.upload(target.cid, path, bytes, password, false)
     } catch (e: Exception) {
         throw ServerSettingError(bannerUploadError(e))
     }
     val url = serverBannerUrl(name, target)
     val key = bannerCacheKey(url)
     // 先填缓存：notifyserverupdated 可能比 serveredit 的应答先到，maybeFetchBanner 会立刻命中，不再重复下载。
-    rememberBanner(key, bytes, type.mime)
-    val result = awaitServerEdit(c, "virtualserver_hostbanner_gfx_url", url)
+    if (!commitCurrent(lease) { SessionBannerCache.rememberMemory(key, bytes, type.mime) }) throw ServerSettingError("连接已断开")
+    BannerDiskCache.write(BannerDiskCache.cacheDir(), key, bytes, type.mime)
+    val result = awaitServerEdit(lease, "virtualserver_hostbanner_gfx_url", url)
     if (result.errorId != "0") {
         throw ServerSettingError(serverEditErrorMessage(result.errorId, result.message))
     }
-    c.post {
-        if (client === c) {
+    if (!isCurrent(lease)) throw ServerSettingError("连接已断开")
+    c.post { commitCurrent(lease) {
+        // The server snapshot may have advanced before this HTTP worker received its acknowledgement.
+        val current = model.serverVars["virtualserver_hostbanner_gfx_url"].orEmpty()
+        if (current == url || current == previousUrl) {
             model.serverVars["virtualserver_hostbanner_gfx_url"] = url
-            banner = bytes
-            bannerType = type.mime
-            currentBannerKey = key
-            lastBannerUrl = url
-            dirty.set(true)
+            val request = beginBannerRequest(url)
+            commitBanner(request, bytes, type.mime, key)
         }
-    }
+    } }
 }
 
 internal fun WebSession.updateServerPasswordImpl(password: String) {
-    val c = client
-    if (c == null || c.state != TsClient.State.CONNECTED || phase != Phase.CONNECTED) {
+    val lease = connectionLease()
+    val c = lease.client
+    if (c == null || !isCurrent(lease) || c.state != TsClient.State.CONNECTED || phase != Phase.CONNECTED) {
         throw ServerSettingError("还没有连上服务器")
     }
     val hasPassword = password.isNotEmpty()
-    val result = awaitServerEdit(c, "virtualserver_password", password)
+    val result = awaitServerEdit(lease, "virtualserver_password", password)
     if (result.errorId != "0") {
         throw ServerSettingError(serverPasswordErrorMessage(result.errorId))
     }
-    c.post {
-        if (client === c) {
+    if (!isCurrent(lease)) throw ServerSettingError("连接已断开")
+    c.post { commitCurrent(lease) {
             // 只保留“有密码”这个事实，别把密码本身继续留在 serverVars 里。
             model.serverVars["virtualserver_password"] = if (hasPassword) "1" else ""
             dirty.set(true)
-        }
-    }
+    } }
 }
 
-private fun WebSession.currentBannerTarget(c: TsClient): ServerBannerTarget {
-    val answer = CompletableFuture<ServerBannerTarget>()
+private fun WebSession.currentBannerTarget(lease: SessionLifecycle.Lease): Pair<ServerBannerTarget, String> {
+    val c = lease.client ?: throw ServerSettingError("连接已断开")
+    val answer = CompletableFuture<Pair<ServerBannerTarget, String>>()
     try {
-        c.post { answer.complete(serverBannerTarget(model.serverVars["virtualserver_hostbanner_gfx_url"])) }
+        c.post {
+            if (!commitCurrent(lease) {
+                val old = model.serverVars["virtualserver_hostbanner_gfx_url"].orEmpty()
+                answer.complete(serverBannerTarget(old) to old)
+            }) answer.completeExceptionally(ServerSettingError("连接已断开"))
+        }
     } catch (_: RejectedExecutionException) {
         throw ServerSettingError("还没有连上服务器")
     }
@@ -90,14 +102,20 @@ private fun WebSession.currentBannerTarget(c: TsClient): ServerBannerTarget {
     }
 }
 
-private fun WebSession.awaitServerEdit(c: TsClient, key: String, value: String): ServerOpResult {
+private fun WebSession.awaitServerEdit(lease: SessionLifecycle.Lease, key: String, value: String): ServerOpResult {
+    val c = lease.client ?: throw ServerSettingError("连接已断开")
     val rc = "server-set-" + serverOpSeq.incrementAndGet()
     val future = CompletableFuture<ServerOpResult>()
-    pendingServerOps[rc] = future
     try {
-        c.sendCommand(Commands.build("serveredit", key to value, "return_code" to rc))
-        return future.get(15, TimeUnit.SECONDS)
+        if (!commitCurrent(lease) {
+            pendingServerOps[rc] = future
+            c.sendCommand(Commands.build("serveredit", key to value, "return_code" to rc))
+        }) throw ServerSettingError("连接已断开")
+        val result = future.get(15, TimeUnit.SECONDS)
+        if (!isCurrent(lease)) throw ServerSettingError("连接已断开")
+        return result
     } catch (e: TimeoutException) {
+        lifecycle.operationTimeouts.incrementAndGet()
         throw ServerSettingError("等待服务器回应超时，请确认是否有权限修改服务器设置")
     } catch (e: java.util.concurrent.ExecutionException) {
         throw ServerSettingError(e.cause?.message?.takeIf { it.isNotBlank() } ?: "连接已断开")
@@ -107,7 +125,7 @@ private fun WebSession.awaitServerEdit(c: TsClient, key: String, value: String):
     } catch (e: RejectedExecutionException) {
         throw ServerSettingError("连接已断开")
     } finally {
-        pendingServerOps.remove(rc)
+        pendingServerOps.remove(rc, future)
     }
 }
 

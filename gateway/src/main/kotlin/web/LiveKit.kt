@@ -62,14 +62,24 @@ object LiveKit {
     fun list(room: String): List<Publisher> = byRoom[room]?.values?.toList() ?: emptyList()
 
     fun add(room: String, publisher: Publisher) {
-        byRoom.computeIfAbsent(room) { ConcurrentHashMap() }[publisher.clientId] = publisher
+        byRoom.compute(room) { _, existing ->
+            val roomMap = existing ?: ConcurrentHashMap()
+            roomMap[publisher.clientId] = publisher
+            roomMap
+        }
     }
 
-    fun remove(room: String, clientId: Int): Publisher? {
-        val roomMap = byRoom[room] ?: return null
-        val publisher = roomMap.remove(clientId) ?: return null
-        if (roomMap.isEmpty()) byRoom.remove(room, roomMap)
-        return publisher
+    /** Remove only the registration owned by this session; another user's newer registration survives. */
+    fun remove(room: String, clientId: Int, expected: Publisher? = null): Publisher? {
+        var removed: Publisher? = null
+        byRoom.computeIfPresent(room) { _, roomMap ->
+            val current = roomMap[clientId]
+            if (current != null && (expected == null || current === expected)) {
+                removed = roomMap.remove(clientId)
+            }
+            if (roomMap.isEmpty()) null else roomMap
+        }
+        return removed
     }
 
     /**

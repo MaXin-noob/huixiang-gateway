@@ -5,15 +5,30 @@ import web.*
 import web.WebSession.Phase
 import web.WebSession.Companion.allSessions
 
-internal fun WebSession.liveRoomKeyImpl(): String? {
-    if (serverKey.isEmpty()) return null
-    val channel = model.ownChannel?.id ?: return null
-    if (channel <= 0) return null
-    return LiveKit.roomName(serverKey, channel)
+/** Leaf lock: never acquires a WebSession lock during cross-session broadcast. */
+internal class SessionLiveRoom {
+    @Volatile private var room: String? = null
+    fun current(): String? = room
+    @Synchronized fun update(value: String?) { room = value }
+    @Synchronized fun emit(expected: String, action: () -> Unit) {
+        if (room == expected) action()
+    }
 }
 
-internal fun WebSession.liveEmitImpl(json: String) {
-    sink.text(json)
+internal fun WebSession.liveRoomKeyImpl(): String? = liveRoomState.current()
+
+/** Called on the TS callback thread while it owns the session monitor. */
+internal fun WebSession.refreshLiveRoom() {
+    val ownChannel = model.ownChannel?.id ?: 0
+    val next = if (serverKey.isNotEmpty() && ownChannel > 0) LiveKit.roomName(serverKey, ownChannel) else null
+    if (next != liveRoomState.current()) {
+        webLiveStop()
+        liveRoomState.update(next)
+    }
+}
+
+internal fun WebSession.liveEmitImpl(room: String, json: String) {
+    liveRoomState.emit(room) { if (!lifecycle.closed) sink.text(json) }
 }
 
 internal fun WebSession.liveTokenImpl(publish: Boolean): LiveKit.TokenResult {
@@ -53,23 +68,26 @@ internal fun WebSession.liveTokenImpl(publish: Boolean): LiveKit.TokenResult {
 
 internal fun WebSession.webLiveStartImpl(): String? {
     if (!LiveProvider.enabled) return "网关没有配置直播厂商"
+    if (lifecycle.closed || phase != Phase.CONNECTED) return "还没有连上服务器"
     val room = liveRoomKey()?.takeIf { it.isNotEmpty() } ?: return "还没有加入频道"
     val own = model.ownClient ?: return "还没有加入频道"
-    LiveKit.add(room, LiveKit.Publisher(own.id, own.nickname, own.uid))
+    val publisher = LiveKit.Publisher(own.id, own.nickname, own.uid)
+    LiveKit.add(room, publisher)
+    liveRegistration = room to publisher
     broadcastLive(room, mapOf("t" to "weblive", "event" to "started", "from" to own.id, "name" to own.nickname))
     return null
 }
 
 internal fun WebSession.webLiveStopImpl() {
-    val room = liveRoomKey() ?: return
-    val clientId = model.ownClient?.id ?: return
-    val publisher = LiveKit.remove(room, clientId) ?: return
+    val (room, registered) = liveRegistration ?: return
+    liveRegistration = null
+    val publisher = LiveKit.remove(room, registered.clientId, registered) ?: return
     broadcastLive(room, mapOf("t" to "weblive", "event" to "stopped", "from" to publisher.clientId))
 }
 
 private fun WebSession.broadcastLive(room: String, message: Map<String, Any?>) {
     val json = Json.write(message)
     for (session in allSessions) {
-        if (session.liveRoomKey() == room) session.liveEmit(json)
+        session.liveEmit(room, json)
     }
 }

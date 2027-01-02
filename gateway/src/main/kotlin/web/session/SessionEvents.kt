@@ -64,20 +64,19 @@ internal fun WebSession.onConnectedImpl(clientId: Int) {
     // identity used in this connection so a delayed response can never publish a different account's data.
     val myTsIdentity = voiceIdentityForClient
     if (c != null && myTsIdentity != null) {
-        val isCurrentMyTsConnection = {
-            client === c &&
-                c.state == TsClient.State.CONNECTED &&
-                voiceIdentityForClient === myTsIdentity &&
-                account.voiceIdentity() === myTsIdentity
-        }
+        val lease = connectionLease()
         account.sendVoiceData { data ->
-            if (isCurrentMyTsConnection()) c.sendMyTsData(data)
+            commitCurrent(lease) {
+                if (c.state == TsClient.State.CONNECTED && voiceIdentityForClient === myTsIdentity && account.voiceIdentity() === myTsIdentity) {
+                    c.sendMyTsData(data)
+                }
+            }
         }
         account.sendVoiceChatTag { payload ->
-            if (isCurrentMyTsConnection()) {
-                c.sendMyTsChatTag(payload)
-            } else {
-                log("$address: myTeamSpeak chat tag sync skipped (STALE_CONNECTION)")
+            commitCurrent(lease) {
+                if (c.state == TsClient.State.CONNECTED && voiceIdentityForClient === myTsIdentity && account.voiceIdentity() === myTsIdentity) {
+                    c.sendMyTsChatTag(payload)
+                }
             }
         }
     } else {
@@ -211,7 +210,10 @@ internal fun WebSession.onCommandImpl(cmd: Command) {
             }
         }
     }
-    if (model.apply(cmd)) dirty.set(true)
+    if (model.apply(cmd)) {
+        refreshLiveRoom()
+        dirty.set(true)
+    }
     // 连上时被直接丢进某个频道的话，密码到这里才有频道 id 可挂
     if (pendingChannelPassword.isNotEmpty()) {
         val own = model.ownChannel?.id ?: 0

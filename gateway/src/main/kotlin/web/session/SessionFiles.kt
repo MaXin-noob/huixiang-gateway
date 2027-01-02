@@ -7,24 +7,42 @@ import web.*
 import web.WebSession.ChannelDownload
 import web.WebSession.Companion.NO_PERMISSION
 
+private data class FileRequest(val lease: SessionLifecycle.Lease, val transfer: FileTransfer, val password: String)
+
+private fun WebSession.fileRequest(cid: Int): FileRequest = synchronized(this) {
+    val lease = connectionLease()
+    val transfer = lease.transfer ?: throw FileTransfer.Error("还没连上服务器")
+    if (!isCurrent(lease)) throw FileTransfer.Error("连接已断开")
+    FileRequest(lease, transfer, filePassword(cid))
+}
+
+private fun WebSession.requireCurrent(request: FileRequest) {
+    if (!isCurrent(request.lease)) {
+        lifecycle.staleResults.incrementAndGet()
+        throw FileTransfer.Error("连接已断开")
+    }
+}
+
 internal fun WebSession.listFilesImpl(cid: Int, path: String) {
-    val f = ft
-    if (f == null) {
-        sink.text(filesMessage(cid, path, emptyList(), "还没连上服务器"))
+    val request = try { fileRequest(cid) } catch (e: FileTransfer.Error) {
+        synchronized(this) { if (!lifecycle.closed) sink.text(filesMessage(cid, path, emptyList(), fileError(e))) }
         return
     }
     try {
         listPool.execute {
+            if (!isCurrent(request.lease)) {
+                lifecycle.staleResults.incrementAndGet()
+                return@execute
+            }
             val body = try {
-                filesMessage(cid, path, f.list(cid, path, filePassword(cid)), null)
+                filesMessage(cid, path, request.transfer.list(cid, path, request.password), null)
             } catch (e: Exception) {
-                log("$address: file list of $path in $cid failed: ${e.message}")
                 filesMessage(cid, path, emptyList(), fileError(e))
             }
-            sink.text(body)
+            commitCurrent(request.lease) { sink.text(body) }
         }
-    } catch (e: RejectedExecutionException) {
-        // 会话已经关掉了，没人在等这份列表
+    } catch (_: RejectedExecutionException) {
+        commitCurrent(request.lease) { sink.text(filesMessage(cid, path, emptyList(), "文件列表请求过多，请稍后重试")) }
     }
 }
 
@@ -32,29 +50,35 @@ internal fun WebSession.channelDownloadImpl(cid: Int, path: String): ChannelDown
     ft?.let { ChannelDownload(it, cid, path, filePassword(cid)) }
 
 internal fun WebSession.uploadFileImpl(cid: Int, path: String, input: java.io.InputStream, size: Long, overwrite: Boolean) {
-    val f = ft ?: throw FileTransfer.Error("还没连上服务器")
-    f.upload(cid, path, input, size, filePassword(cid), overwrite)
+    val request = fileRequest(cid)
+    request.transfer.upload(cid, path, input, size, request.password, overwrite)
+    requireCurrent(request)
 }
 
 internal fun WebSession.deleteFileImpl(cid: Int, path: String) {
-    val f = ft ?: throw FileTransfer.Error("还没连上服务器")
-    f.delete(cid, path, filePassword(cid))
+    val request = fileRequest(cid)
+    request.transfer.delete(cid, path, request.password)
+    requireCurrent(request)
 }
 
 internal fun WebSession.createFolderImpl(cid: Int, path: String) {
-    val f = ft ?: throw FileTransfer.Error("还没连上服务器")
-    f.createDirectory(cid, path, filePassword(cid))
+    val request = fileRequest(cid)
+    request.transfer.createDirectory(cid, path, request.password)
+    requireCurrent(request)
 }
 
 internal fun WebSession.renameFileImpl(cid: Int, path: String, newName: String): String {
-    val f = ft ?: throw FileTransfer.Error("还没连上服务器")
+    val request = fileRequest(cid)
+    val f = request.transfer
     val parent = path.substringBeforeLast('/', "").ifEmpty { "/" }
     val to = if (parent == "/") "/$newName" else "$parent/$newName"
     // 服务器会静默覆盖同名目标，所以先查一次，免得一声不响吞掉别人的文件
-    if (f.list(cid, parent, filePassword(cid)).any { it.name == newName }) {
+    if (f.list(cid, parent, request.password).any { it.name == newName }) {
         throw FileTransfer.Error("同名文件已存在", FileTransfer.FILE_EXISTS)
     }
-    f.rename(cid, path, to, filePassword(cid))
+    requireCurrent(request)
+    f.rename(cid, path, to, request.password)
+    requireCurrent(request)
     return to
 }
 

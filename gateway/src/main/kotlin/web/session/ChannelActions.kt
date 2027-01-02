@@ -81,8 +81,8 @@ internal fun WebSession.editChannelImpl(
 ) {
     val c = client ?: return
     // 读 model 必须在连接自己的线程上（ServerModel 不是线程安全的）
-    c.post {
-        val ch = model.channels[cid] ?: return@post
+    c.post { commitClient(c) {
+        val ch = model.channels[cid] ?: return@commitClient
         val cur = ChannelEdits.settingsOf(ch)
         val s = cur.copy(
             name = name ?: cur.name,
@@ -101,15 +101,15 @@ internal fun WebSession.editChannelImpl(
         // edit() 只在换父级时才带 order；同一父级下的排序要单独发一次 channel_order。
         if (s.parent == ch.parent && s.after != cur.after) edits += ChannelEdits.reorder(ch, s.after)
         sendOp(c, "修改频道", edits)
-    }
+    } }
 }
 
 internal fun WebSession.deleteChannelImpl(cid: Int) {
     val c = client ?: return
-    c.post {
-        val ch = model.channels[cid] ?: return@post
+    c.post { commitClient(c) {
+        val ch = model.channels[cid] ?: return@commitClient
         sendOp(c, "删除频道", listOf(ChannelEdits.delete(ch)))
-    }
+    } }
 }
 
 private fun WebSession.kindOf(value: String, fallback: ChannelEdits.Kind): ChannelEdits.Kind = when (value) {
