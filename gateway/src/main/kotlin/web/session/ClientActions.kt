@@ -4,7 +4,6 @@ import tsproto.ChannelEdits
 import tsproto.Commands
 import tsproto.TsClient
 import web.*
-import web.WebSession.OpState
 
 internal fun WebSession.renameImpl(name: String) {
     val c = client ?: return
@@ -21,11 +20,8 @@ internal fun WebSession.personDetailsImpl(clid: Int) {
 internal fun WebSession.pokeImpl(clid: Int, text: String = "") {
     val c = client ?: return
     if (clid <= 0) return
-    val id = "poke-" + opSeq.incrementAndGet()
-    pendingOps[id] = OpState("戳一戳", 1)
-    c.sendCommand(
-        Commands.build("clientpoke", "clid" to clid, "msg" to text.ifBlank { "戳了你一下" }, "return_code" to id)
-    )
+    sendOp(c, "戳一戳", listOf(ChannelEdits.Edit("clientpoke",
+        listOf("clid" to clid, "msg" to text.ifBlank { "戳了你一下" }))), prefix = "poke")
 }
 
 internal fun WebSession.setInputMutedImpl(muted: Boolean) {

@@ -136,17 +136,8 @@ class WebSession(
     }
     internal val dirty = AtomicBoolean(false)
 
-    /** 频道管理操作的应答跟踪：一批命令共用一个 return_code，全部成功或出现错误时回页面一条 chanOp。 */
-    internal val opSeq = AtomicInteger(0)
-    internal val pendingOps = ConcurrentHashMap<String, OpState>()
-
-    /**
-     * 新建频道时选了头像的那批操作：频道图标是权限 `i_icon_id`，得等 `channelcreate` 应答带回新频道的 `cid`
-     * 后，再补一条 `channeladdperm`。这里按 return_code 记下待设的图标 id，见 [handleOpResult]。
-     */
-    internal val pendingCreateIcons = ConcurrentHashMap<String, Long>()
-
-    internal class OpState(val label: String, var remaining: Int, var failed: Boolean = false)
+    /** Channel and member operations share a bounded, connection-owned timeout tracker. */
+    internal val pendingOperations = PendingOperations()
 
     /** 服务器设置命令（serveredit）的应答跟踪；与频道管理、文件传输的 return_code 分开。 */
     internal val serverOpSeq = AtomicInteger(0)
@@ -270,6 +261,9 @@ class WebSession(
         avatars[avatarId] = this
         allSessions.add(this)
         pushTimer.scheduleWithFixedDelay({
+            lifecycle.release("operation-timeout") {
+                synchronized(this) { if (!closed) expireChannelOperations() }
+            }
             lifecycle.release("state-push") { if (!closed && dirty.getAndSet(false)) push() }
         }, PUSH_MS, PUSH_MS, TimeUnit.MILLISECONDS)
     }
@@ -505,8 +499,7 @@ class WebSession(
         ft = null
         voiceIdentityForClient = null
         lifecycle.release("server-operations") { failPendingServerOps("连接已断开") }
-        pendingOps.clear()
-        pendingCreateIcons.clear()
+        pendingOperations.clear()
         channelPasswords.clear()
         pendingChannelPassword = ""
         descRequested.clear()
