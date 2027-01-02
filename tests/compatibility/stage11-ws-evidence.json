@@ -1,0 +1,224 @@
+{
+  "baseline": "09e2024e83900512cef22ca5e81367865803335c",
+  "interpretation": "Evidence routing, not a test result. Require matching PASS logs from the same run. Guest/negative shapes and positive mock-provider coverage are not full paired authenticated traffic.",
+  "suites": {
+    "orig_session": "run-session-parity.py --frontend: actual connected state, shutdown/recovery and original frontend Gateway",
+    "voice": "run-voice-parity.py: synthetic codec 4/5, binary voice start/stop and mute",
+    "actions": "run-session-parity.py --actions --frontend: TS channel/client commands, operation results, move and history",
+    "chat": "run-session-parity.py --chat --frontend: public/private text, history and errors",
+    "files": "run-session-parity.py --files --frontend: authorized test token, list and synthetic transfer",
+    "guest": "run-local.py / stage11-ws.mjs: signed-out session full JSON frame and sequence",
+    "rtc": "run-local.py --paired-rtc: two actual gateway processes, native signaling, server ping, confirmed channel moves and running WS weblive started/stopped; fixed Kotlin ignores optional browser renegotiateOffer/reconnectOffer (live pong verified); Rust extends them; both receive TS-originated re-offers.",
+    "httpws": "run-local.py / compare.mjs: valid auth ready/ping/pong and close codes",
+    "rustaccount": "account_stage9 with synthetic provider, signed-in success is not a paired Kotlin login"
+  },
+  "incoming": [
+    {
+      "type": "auth",
+      "suite": "httpws",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "connect",
+      "suite": "orig_session",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "leave",
+      "suite": "orig_session",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "ping",
+      "suite": "httpws",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "join",
+      "suite": "rtc",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "say",
+      "suite": "chat",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "history",
+      "suite": "chat",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "rename",
+      "suite": "actions",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "mute",
+      "suite": "voice",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "away",
+      "suite": "actions",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "person",
+      "suite": "actions",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "events",
+      "suite": "guest",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "poke",
+      "suite": "actions",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "channel",
+      "suite": "actions",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "stream",
+      "suite": "rtc",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "file",
+      "suite": "files",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "account",
+      "suite": "guest",
+      "scope": "paired guest/disabled frames; separate Rust synthetic-provider successful flow"
+    },
+    {
+      "type": "cloud",
+      "suite": "guest",
+      "scope": "paired guest/disabled frames; separate Rust synthetic-provider successful flow"
+    }
+  ],
+  "outgoing": [
+    {
+      "type": "ready",
+      "suite": "httpws",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "pong",
+      "suite": "httpws",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "serverPing",
+      "suite": "rtc",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "identity",
+      "suite": "orig_session",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "state",
+      "suite": "orig_session",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "chat",
+      "suite": "chat",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "history",
+      "suite": "chat",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "files",
+      "suite": "files",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "account",
+      "suite": "guest",
+      "scope": "paired guest/disabled frames; separate Rust synthetic-provider successful flow"
+    },
+    {
+      "type": "remember",
+      "suite": "rustaccount",
+      "scope": "fixed Kotlin source reference + Rust synthetic-provider positive wire; NOT a dual running-provider result"
+    },
+    {
+      "type": "bookmarks",
+      "suite": "guest",
+      "scope": "paired guest/disabled frames; separate Rust synthetic-provider successful flow"
+    },
+    {
+      "type": "contacts",
+      "suite": "guest",
+      "scope": "paired guest/disabled frames; separate Rust synthetic-provider successful flow"
+    },
+    {
+      "type": "cloud",
+      "suite": "guest",
+      "scope": "paired guest/disabled frames; separate Rust synthetic-provider successful flow"
+    },
+    {
+      "type": "cloudChat",
+      "suite": "guest",
+      "scope": "paired guest/disabled frames; separate Rust synthetic-provider successful flow"
+    },
+    {
+      "type": "cloudMessage",
+      "suite": "rustaccount",
+      "scope": "fixed Kotlin source reference + Rust synthetic-provider positive wire; NOT a dual running-provider result"
+    },
+    {
+      "type": "cloudSend",
+      "suite": "guest",
+      "scope": "paired guest/disabled frames; separate Rust synthetic-provider successful flow"
+    },
+    {
+      "type": "stream",
+      "suite": "rtc",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "weblive",
+      "suite": "rtc",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "chanOp",
+      "suite": "actions",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "person",
+      "suite": "actions",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "serverEvents",
+      "suite": "actions",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "serverEvent",
+      "suite": "actions",
+      "scope": "paired synthetic business path"
+    },
+    {
+      "type": "poke",
+      "suite": "actions",
+      "scope": "paired synthetic business path"
+    }
+  ]
+}

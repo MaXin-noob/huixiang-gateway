@@ -1,20 +1,11 @@
-# 构建产物 / 依赖
-gateway/build/
-gateway/.gradle/
-gateway/.kotlin/
-.gradle/
-build/
+/target/
+.env
+.env.*
+!.env.example
+/data/
+/chat-history/
+/banner-cache/
+*.sqlite*
+*.db
 *.log
-
-# 本地临时文件
-.tmp/
-.tmp-shots/
-AGENTS.md
-部署记录.md
-
-# 运行数据
-chat-history/
-
-# 系统
-.DS_Store
-Thumbs.db
+*.wav
