@@ -154,6 +154,29 @@ docker build -t huixiang-gateway .
 └─ README.md
 ```
 
+## 模块职责（一期架构重构）
+
+单一 Ktor/Netty 进程和原有 TeamSpeak UDP 栈不变。启动入口仍是 `web.GatewayKt`，容器健康入口仍为 `web.HealthCheckKt`。
+
+| 位置 | 职责 |
+| --- | --- |
+| `web/Gateway.kt` | 环境配置、数据库/历史初始化、插件安装、各路由装配 |
+| `web/routes/` | Auth/GitHub/Mapay/Account/File/Media/Server/Rtc/Static 九组 Ktor 路由 |
+| `web/security/` | Origin、访问口令、内部主机限制、来源 IP、文件路径、会话 Cookie/身份 |
+| `web/websocket/WebSocketRoute.kt` | 握手、每标签页会话、认证后恢复账号、单一发送协程与关闭 |
+| `web/websocket/MessageDispatcher.kt` | JSON 消息分派、语音二进制解析（codec 4/5，保留空帧） |
+| `web/websocket/ConnectionLimiter.kt` | 原单 IP 4、全局 96 连接限制 |
+| `web/WebSession.kt` | 当前 TS 连接和会话资源的唯一所有者；保留原入口和同步边界 |
+| `web/session/` | ChannelActions、ClientActions、SessionChat、SessionFiles、SessionMedia、SessionLive、SessionServerSettings、SessionSnapshot、SessionEvents |
+| `web/session/SessionSnapshot.kt` | 只读构造状态、频道树与成员字段；120ms 合并推送仍由会话协调 |
+| `web/session/SessionEvents.kt` | 按原顺序处理 TS 回调：文件应答、更新前事件、模型、媒体和信令 |
+| `tsproto/` | 底层协议、账号/文件/加密实现，现有文件传输修复保留 |
+
+一期采用包内 `internal` 扩展操作来拆分真实业务方法体，WebSession 保留单一状态所有权和 HTTP/WS 调用入口；不会引入 DI、事件总线或复制状态。回调原有的会话锁、TS 线程约束和状态快照顺序不变。媒体缓存保持原容量和磁盘路径。队列仍为原 256 帧，稳定性和慢连接新策略在独立二期实施。
+
+常规本地验证（无需真实服务）：`.\\gradlew.bat -p gateway test build installDist --console=plain`。真实双端、压力、`gatewayDownloadSoak` 与长测必须获本轮授权，不能默认进入 CI。
+
+
 ## 🔗 相关仓库
 
 | 仓库 | 说明 |
