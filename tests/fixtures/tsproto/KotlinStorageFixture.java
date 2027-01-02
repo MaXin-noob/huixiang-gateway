@@ -15,7 +15,8 @@ public class KotlinStorageFixture {
     public static void main(String[] args) throws Exception {
         if(args.length!=2 || !Set.of("create","verify").contains(args[0])) throw new IllegalArgumentException("create/verify fixture dir");
         Path dir=Path.of(args[1]);check(Files.isDirectory(dir));check(dir.toAbsolutePath().toString().contains("stage7-storage-parity"));
-        Path db=dir.resolve("auth.db"), hist=dir.resolve("history"), banners=dir.resolve("banner");
+        boolean deployLayout = "1".equals(System.getenv("STAGE12_STORAGE_LAYOUT"));
+        Path db=dir.resolve("auth.db"), hist=dir.resolve(deployLayout ? "chat-history" : "history"), banners=dir.resolve(deployLayout ? "banner-cache" : "banner");
         if(args[0].equals("create")){
             check(!Files.exists(db));
             try(AuthStore a=new AuthStore(db.toString())){

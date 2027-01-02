@@ -3,9 +3,10 @@ Usage: python tests/compatibility/audit-stage11-ledger.py path/to/workspace.log 
 """
 import json,re,sys,xml.etree.ElementTree as ET
 from pathlib import Path
+from kotlin_baseline import baseline_dir
 root=Path(__file__).resolve().parents[2]
 log=Path(sys.argv[1]).resolve()
-junit=Path(sys.argv[2]) if len(sys.argv)>2 else root.parent/'网关/gateway/build/test-results/test'
+junit=Path(sys.argv[2]) if len(sys.argv)>2 else baseline_dir()/'gateway/build/test-results/test'
 ledger=json.loads((root/'tests/compatibility/test-ledger.json').read_text(encoding='utf-8'))['tests']
 actual={}
 for f in junit.glob('TEST-*.xml'):

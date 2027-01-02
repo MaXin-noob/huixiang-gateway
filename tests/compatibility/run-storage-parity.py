@@ -1,10 +1,11 @@
 # Cross-version storage parity, never opens any real database or user history.
 from pathlib import Path
+from kotlin_baseline import baseline_dir
 import os, subprocess, time, json, shutil
-r=Path(__file__).resolve().parents[2];old=r.parent/'网关'
+r=Path(__file__).resolve().parents[2];old=baseline_dir()
 sha=subprocess.check_output(['git','-C',str(old),'rev-parse','HEAD'],text=True).strip()
 assert sha=='09e2024e83900512cef22ca5e81367865803335c'
-base=r/'target'/'stage7-storage-parity';base.mkdir(exist_ok=True);run=base/time.strftime('%Y%m%d-%H%M%S');run.mkdir()
+base=r/'target'/'stage7-storage-parity';base.mkdir(parents=True,exist_ok=True);run=base/time.strftime('%Y%m%d-%H%M%S');run.mkdir()
 env={k:v for k,v in os.environ.items() if not k.upper().startswith(('GITHUB_','MAPAY_','LIVEKIT_','VOLC_RTC_','AUTH_','CHAT_HISTORY_DIR','BANNER_CACHE_DIR','JAVA_TOOL_OPTIONS','JDK_JAVA_OPTIONS','_JAVA_OPTIONS'))}
 env['STAGE7_STORE_FIXTURE']=str(run)
 flags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0

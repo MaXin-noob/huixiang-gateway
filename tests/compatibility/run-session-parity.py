@@ -1,7 +1,8 @@
 # Start baseline Kotlin in an isolated local workspace, then compare real WS snapshots via a synthetic UDP peer.
 from pathlib import Path
+from kotlin_baseline import baseline_dir
 import os, subprocess, socket, time, json, urllib.request, shutil, sys
-r=Path(__file__).resolve().parents[2]; old=r.parent/'网关'
+r=Path(__file__).resolve().parents[2]; old=baseline_dir()
 assert subprocess.check_output(['git','-C',str(old),'rev-parse','HEAD'],text=True).strip()=='09e2024e83900512cef22ca5e81367865803335c'
 base=r/'target'/('stage8-files-parity' if '--files' in sys.argv else 'stage7-chat-parity' if '--chat' in sys.argv else 'stage6-actions-parity' if '--actions' in sys.argv else 'stage4-parity');base.mkdir(exist_ok=True);run=base/time.strftime('%Y%m%d-%H%M%S');run.mkdir()
 flags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0

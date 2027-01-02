@@ -1,7 +1,8 @@
 # Fixed baseline, synthetic loopback only. Run kotlin first, then rust after a release build.
 from pathlib import Path
+from kotlin_baseline import baseline_dir
 import os, sys, subprocess, time, json, socket, http.client, shutil
-RUST=Path(__file__).resolve().parents[2]; ROOT=RUST.parent; OLD=ROOT/'网关'; HERE=RUST/'target'/'stage9-account-parity'; HERE.mkdir(parents=True,exist_ok=True)
+RUST=Path(__file__).resolve().parents[2]; ROOT=RUST.parent; OLD=baseline_dir(); HERE=RUST/'target'/'stage9-account-parity'; HERE.mkdir(parents=True,exist_ok=True)
 assert subprocess.check_output(['git','-C',str(OLD),'rev-parse','HEAD'],text=True).strip()=='09e2024e83900512cef22ca5e81367865803335c'
 assert sys.argv[1] in ('kotlin','rust'); label=sys.argv[1]; flag=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0
 run=HERE/(label+'-'+time.strftime('%Y%m%d-%H%M%S'));run.mkdir()
