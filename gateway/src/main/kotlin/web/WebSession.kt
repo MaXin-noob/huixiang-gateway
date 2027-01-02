@@ -1,5 +1,7 @@
 package web
 
+import web.security.*
+
 import tsproto.ChannelEdits
 import tsproto.Command
 import tsproto.Commands

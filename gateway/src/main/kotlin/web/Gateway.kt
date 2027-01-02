@@ -46,6 +46,8 @@ import java.net.URI
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import web.security.*
+import web.websocket.ConnectionLimiter
 
 /**
  * The web client's server: it holds the TeamSpeak connections the browser cannot make itself.
@@ -102,128 +104,10 @@ private fun fetchMatrixAvatar(matrixId: String): Pair<ByteArray, String>? {
     } catch (_: Exception) { null }
 }
 
-object Limits {
-    /** Nobody needs more than a handful of tabs, and each one is a UDP socket plus a thread. */
-    const val PER_IP = 4
-    const val TOTAL = 96
 
-    /** A TeamSpeak host name, IPv4 or bracketed IPv6: nothing clever gets past this. */
-    val HOST = Regex("""^[A-Za-z0-9._-]{1,253}$|^\[[0-9A-Fa-f:.]{2,45}]$|^\d{1,3}(\.\d{1,3}){3}$""")
+internal val gatewayLog = LoggerFactory.getLogger("web-gateway")
+private val log = gatewayLog
 
-    /** The most a tab may send in one frame: a text message or one voice frame, nothing larger. */
-    const val FRAME = 64 * 1024
-
-    /** How long a new socket may stay unauthenticated before it is dropped. */
-    const val AUTH_MS = 5_000L
-}
-
-/**
- * Who may use this gateway at all.
- *
- * Two checks, and they stop different people:
- *
- * · **Origin.** A browser sets this header itself and page script cannot change it, so an allow-list keeps every
- *   other site from opening a socket here inside its visitors' browsers. WebSocket has no same-origin policy of
- *   its own, so without this check any page on the internet could borrow a visitor's network to reach this box.
- *
- * · **Token.** An origin check does nothing against `curl`. A shared password does. It is compared in constant
- *   time and it lives in the server's environment, never in the bundle, so reading the front end does not reveal it.
- *
- * Neither is a login. Anyone who has the token may use the gateway as themselves; if it needs to be per-person,
- * that is an account system, not a token.
- */
-class Access(
-    val origins: Set<String>,
-    val token: String?,
-    allowedInternalHosts: Set<String> = emptySet(),
-) {
-
-    /**
-     * 默认把解析到内网/回环的 TeamSpeak 主机当成 SSRF 拒绝；这里只保存显式放行的确切主机名。
-     * 配置和入参都做首尾去空白、转小写；不做任何通配或后缀匹配。
-     */
-    val allowedInternalHosts: Set<String> = allowedInternalHosts
-        .map(::normalizeInternalHost)
-        .filter { it.isNotEmpty() }
-        .toSet()
-
-    /** Same-origin requests and non-browser clients (no `Origin` at all) reach the token check instead. */
-    fun originAllowed(call: ApplicationCall): Boolean {
-        val origin = call.request.headers[HttpHeaders.Origin]?.trim()?.trimEnd('/') ?: return true
-        if (origins.contains(origin)) return true
-        val host = call.request.headers[HttpHeaders.Host]?.substringBefore(':') ?: return false
-        return try {
-            URI(origin).host?.equals(host, ignoreCase = true) == true
-        } catch (e: Exception) {
-            false
-        }
-    }
-
-    /** SSRF 白名单：只有规范化后精确命中的主机才跳过 isInternal 的内网拒绝。 */
-    fun allowsInternalHost(host: String): Boolean =
-        normalizeInternalHost(host) in allowedInternalHosts
-
-    /** Constant-time, so a wrong guess costs the same as a right one right up to the last byte. */
-    fun tokenMatches(given: String?): Boolean {
-        val want = token ?: return true
-        if (given == null) return false
-        return MessageDigest.isEqual(given.toByteArray(), want.toByteArray())
-    }
-
-    companion object {
-        fun fromEnvironment(): Access = Access(
-            origins = (System.getenv("ALLOWED_ORIGINS") ?: "")
-                .split(',').map { it.trim().trimEnd('/') }.filter { it.isNotEmpty() }.toSet(),
-            token = System.getenv("ACCESS_TOKEN")?.takeIf { it.isNotBlank() },
-            allowedInternalHosts = parseAllowedInternalHosts(System.getenv("ALLOWED_INTERNAL_HOSTS")),
-        )
-
-        internal fun parseAllowedInternalHosts(raw: String?): Set<String> =
-            raw.orEmpty().split(',').map(::normalizeInternalHost).filter { it.isNotEmpty() }.toSet()
-    }
-}
-
-private fun normalizeInternalHost(host: String): String = host.trim().lowercase()
-
-private val log = LoggerFactory.getLogger("web-gateway")
-private val openTotal = AtomicInteger(0)
-private val openPerIp = ConcurrentHashMap<String, AtomicInteger>()
-
-/**
- * The header a transfer request names its session by.
- *
- * A header rather than a path segment, so the token never lands in a proxy's access log. A header rather than a
- * cookie, because a cookie would follow the person into every other tab of this site and outlive the session it
- * names; this one dies with the tab, in [WebSession.fileSessions].
- */
-private const val FILE_TOKEN = "X-File-Token"
-
-/**
- * The cookie that lets a browser come back to a signed-in account.
- *
- * It holds a random id, never a myTeamSpeak token, and it is HttpOnly so no script — not this app's, not an
- * injected one — can read it. The session it names lives in [RememberedAccounts], in this process's memory.
- *
- * 分域部署后它由网关域（ts.server.xinmouren.cn）种下、host-only；ts.xinmouren.cn 与 ts.server.xinmouren.cn
- * 同属 xinmouren.cn（same-site），SameSite=Lax 下仍会随 credentials: 'include' 的跨域请求带上。
- */
-private const val ACCOUNT_COOKIE = "huixiang_account"
-
-/** Cookie syntax is strict; an id is 48 hex characters, so anything outside this alphabet is not ours. */
-private fun validResumeId(id: String): Boolean =
-    id.length in 8..64 && id.all { it in '0'..'9' || it in 'a'..'z' || it in 'A'..'Z' }
-
-/** Behind Nginx the socket is plain HTTP; the header is what says the browser saw HTTPS. */
-private fun isSecure(call: ApplicationCall): Boolean =
-    call.request.origin.scheme == "https" ||
-        call.request.headers["X-Forwarded-Proto"]?.equals("https", ignoreCase = true) == true
-
-private fun accountCookie(call: ApplicationCall, id: String, maxAgeSeconds: Long): String =
-    "$ACCOUNT_COOKIE=$id; Path=/; HttpOnly; SameSite=Lax; Max-Age=$maxAgeSeconds" +
-        if (isSecure(call)) "; Secure" else ""
-
-private fun forgottenAccountCookie(call: ApplicationCall): String =
-    "$ACCOUNT_COOKIE=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0" + if (isSecure(call)) "; Secure" else ""
 
 fun main() {
     val port = System.getenv("PORT")?.toIntOrNull() ?: 8080
@@ -1065,7 +949,7 @@ fun Application.gateway(
                 close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "origin not allowed"))
                 return@webSocket
             }
-            if (!acquire(ip)) {
+            if (!ConnectionLimiter.acquire(ip)) {
                 close(CloseReason(CloseReason.Codes.TRY_AGAIN_LATER, "too many connections"))
                 return@webSocket
             }
@@ -1122,7 +1006,7 @@ fun Application.gateway(
             } finally {
                 session.close()
                 sender.cancel()
-                release(ip)
+                ConnectionLimiter.release(ip)
             }
         }
     }
@@ -1161,34 +1045,6 @@ private fun staticCacheControl(path: String): String = when {
     else -> "public, max-age=86400"
 }
 
-/**
- * The person's own address, not the proxy's.
- *
- * `wss` means something in front terminates TLS, so every socket would arrive from the proxy and the per-IP cap
- * would apply to the whole internet at once. `X-Forwarded-For` is believed only when the connection really did
- * come from this machine or a private network; trusting it from anyone would let a client name its own address
- * and walk past the cap.
- */
-private fun clientIp(call: ApplicationCall): String {
-    val direct = call.request.origin.remoteHost
-    if (!isLocalPeer(direct)) return direct
-    val forwarded = call.request.headers["X-Forwarded-For"]
-        ?.split(',')?.firstOrNull()?.trim()
-    return forwarded?.takeIf { it.isNotEmpty() && it.length <= 45 } ?: direct
-}
-
-/** Whether [host] is this machine or the private network a proxy would sit on. Names are not resolved. */
-private fun isLocalPeer(host: String): Boolean {
-    val literal = host.matches(Regex("""^\d{1,3}(\.\d{1,3}){3}$""")) || host.contains(':')
-    if (!literal) return false
-    return try {
-        val addr = InetAddress.getByName(host.trim('[', ']'))
-        addr.isLoopbackAddress || addr.isSiteLocalAddress
-    } catch (e: Exception) {
-        false
-    }
-}
-
 /** The `token` field of an `auth` message, or null for anything else. */
 private fun tokenOf(frame: Frame): String? {    val text = (frame as? Frame.Text)?.readText() ?: return null
     return try {
@@ -1200,9 +1056,6 @@ private fun tokenOf(frame: Frame): String? {    val text = (frame as? Frame.Text
     }
 }
 
-/** Which tab's session this request belongs to; null when the token names nothing alive. */
-private fun ApplicationCall.fileSession(): WebSession? =
-    request.headers[FILE_TOKEN]?.takeIf { it.length in 16..64 }?.let { WebSession.byFile(it) }
 
 private suspend fun ApplicationCall.respondSettingError(status: HttpStatusCode, message: String) {
     respondText(
@@ -1212,17 +1065,6 @@ private suspend fun ApplicationCall.respondSettingError(status: HttpStatusCode, 
     )
 }
 
-/**
- * A virtual path in a channel's file area: `/` or `/dir/file`. Anything that could climb out of it or is
- * absurdly long is refused here — TeamSpeak would refuse it too, but a door is cheaper shut at this end.
- */
-private fun filePath(raw: String?): String? {
-    val p = raw?.trim().orEmpty()
-    if (p.isEmpty()) return "/"
-    if (!p.startsWith('/') || p.length > 512) return null
-    if (p.split('/').any { it == ".." }) return null
-    return p
-}
 
 private data class GitHubCallbackResult(val result: String, val account: RememberedAccount? = null)
 
@@ -1489,59 +1331,6 @@ private suspend fun ApplicationCall.handleMapayCallback(
     deliverMapayOutcome(cached)
 }
 
-/**
- * 当前请求对应的 myTS 账号名：带了 X-File-Token 就只认该标签页会话（与头像接口一致），
- * 否则退回 huixiang_account cookie 背后的记住登录快照。
- */
-private fun ApplicationCall.currentMytsUsername(): String? {
-    val fileToken = request.headers[FILE_TOKEN]
-    if (fileToken != null) {
-        val session = fileToken.takeIf { it.length in 16..64 }?.let { WebSession.byFile(it) } ?: return null
-        return session.accountUsername()
-    }
-    val cookie = request.cookies[ACCOUNT_COOKIE] ?: return null
-    if (!validResumeId(cookie)) return null
-    return RememberedAccounts.get(cookie)?.username?.takeIf { it.isNotBlank() }
-}
-
-/**
- * 当前 myTS 账号名是否已存在 GitHub 或 QQ/微信绑定；用于 logout 时决定是否保留 myTS token，
- * 避免绑定快照里的 token 被主动吊销。
- */
-private fun AuthStore?.hasThirdPartyBinding(username: String): Boolean {
-    val store = this ?: return false
-    if (username.isBlank()) return false
-    return try {
-        store.findBindingByMytsUsername(username) != null ||
-            store.findMapayBindingsByMytsUsername(username).isNotEmpty()
-    } catch (_: Exception) {
-        false
-    }
-}
-
-/** A single path segment: no '/', no "..", not blank, not absurdly long. */
-private fun isPlainName(name: String): Boolean =
-    name.isNotEmpty() && name.length <= 255 && name != "." && name != ".." && '/' !in name
-
-private fun acquire(ip: String): Boolean {
-    if (openTotal.incrementAndGet() > Limits.TOTAL) {
-        openTotal.decrementAndGet()
-        return false
-    }
-    val n = openPerIp.computeIfAbsent(ip) { AtomicInteger(0) }
-    if (n.incrementAndGet() > Limits.PER_IP) {
-        n.decrementAndGet()
-        openTotal.decrementAndGet()
-        return false
-    }
-    return true
-}
-
-private fun release(ip: String) {
-    openTotal.decrementAndGet()
-    openPerIp[ip]?.let { if (it.decrementAndGet() <= 0) openPerIp.remove(ip, it) }
-}
-
 /** Text frames: what the tab wants. Anything unknown is ignored, so an older tab keeps working. */
 private fun onText(session: WebSession, text: String, ip: String, access: Access) {
     val m = try {
@@ -1743,38 +1532,3 @@ private fun onBinary(session: WebSession, bytes: ByteArray) {
         }
     }
 }
-
-/**
- * A gateway that connects anywhere is an open proxy: it would let a stranger on the internet have this machine
- * reach addresses it can reach and the stranger cannot. Loopback and private ranges are refused for that reason.
- * Exact hostnames in `ALLOWED_INTERNAL_HOSTS` are allowed to resolve internally; see [isInternalHostBlocked].
- */
-internal fun isInternal(
-    host: String,
-    resolve: (String) -> InetAddress = { InetAddress.getByName(it) },
-): Boolean = try {
-    val addr = resolve(host.trim('[', ']'))
-    addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress || addr.isAnyLocalAddress ||
-        addr.isMulticastAddress
-} catch (e: Exception) {
-    // A name that does not resolve is not a proxy risk; the connection will say so to the person trying.
-    false
-}
-
-/**
- * 只有 `ALLOWED_INTERNAL_HOSTS` 里精确列出的主机才跳过内网拒绝；其余主机仍走 [isInternal] 的 SSRF 规则。
- * 白名单不作用于其它地址，也不做通配/后缀匹配。
- */
-internal fun isInternalHostBlocked(
-    host: String,
-    access: Access,
-    resolve: (String) -> InetAddress = { InetAddress.getByName(it) },
-): Boolean = !access.allowsInternalHost(host) && isInternal(host, resolve)
-
-/** connect 的完整拒绝条件：保留主机名校验和端口范围校验，只有内网判定部分接受精确白名单。 */
-internal fun connectTargetRejected(
-    host: String,
-    port: Int,
-    access: Access,
-    resolve: (String) -> InetAddress = { InetAddress.getByName(it) },
-): Boolean = !Limits.HOST.matches(host) || port !in 1..65535 || isInternalHostBlocked(host, access, resolve)

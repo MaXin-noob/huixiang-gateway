@@ -1,5 +1,7 @@
 package web
 
+import web.security.*
+
 import java.net.InetAddress
 import kotlin.test.Test
 import kotlin.test.assertEquals
