@@ -123,3 +123,9 @@ private fun WebSession.bannerUploadError(e: Throwable): String = when ((e as? Fi
     FileTransfer.FILE_EXISTS -> "同名封面文件已存在，请重试"
     else -> fileError(e)
 }
+
+internal fun WebSession.handleServerSettingResult(rc: String, id: String?, message: String, extra: String?): Boolean {
+    val pending = pendingServerOps.remove(rc) ?: return false
+    pending.complete(ServerOpResult(id.orEmpty(), message, extra))
+    return true
+}

@@ -132,8 +132,7 @@ internal class DownloadNettyFixture(private val accessToken: String? = null, pri
                 }
             }
         }, { InetAddress.getLoopbackAddress() }, downloadReadTimeoutMs=readTimeoutMs)
-        val field = WebSession::class.java.getDeclaredField("ft").apply { isAccessible = true }
-        field.set(session, transfer)
+        session.installFixtureTransfer(transfer)
         return Session(ws, listener, token, transfer).also { sessions.add(it) }
     }
     class Listener : WebSocket.Listener {
@@ -168,11 +167,7 @@ internal class DownloadNettyFixture(private val accessToken: String? = null, pri
             runCatching { ws.sendClose(WebSocket.NORMAL_CLOSURE, "test close").get(3, TimeUnit.SECONDS); listener.ended.get(3, TimeUnit.SECONDS) }
             ws.abort()
             await(3000) { WebSession.byFile(token) == null }
-            val slotsField = FileTransfer::class.java.getDeclaredField("slots").apply { isAccessible = true }
-            val slots = slotsField.get(transfer) as java.util.concurrent.Semaphore
-            val waiterField = FileTransfer::class.java.getDeclaredField("waiters").apply { isAccessible = true }
-            val waiters = waiterField.get(transfer) as Collection<*>
-            await(3000) { slots.availablePermits() == 4 && waiters.isEmpty() }
+            await(3000) { transfer.availableSlots() == 4 && transfer.pendingWaiters() == 0 }
         }
     }
     fun requestWithToken(name: String, token: String) = HttpRequest.newBuilder(

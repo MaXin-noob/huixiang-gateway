@@ -4,7 +4,6 @@ import tsproto.Json
 import tsproto.ServerModel
 import web.*
 
-
 internal fun WebSession.snapshotText(): String = Json.write(
     linkedMapOf(
         "t" to "state",

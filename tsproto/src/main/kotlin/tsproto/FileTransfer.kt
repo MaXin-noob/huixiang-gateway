@@ -74,6 +74,9 @@ class FileTransfer internal constructor(
     private val waiters = CopyOnWriteArrayList<Waiter>()
     private val counter = AtomicInteger(0)
     private val slots = Semaphore(4) // a few at once, like WebTS
+
+    internal fun availableSlots(): Int = slots.availablePermits()
+    internal fun pendingWaiters(): Int = waiters.size
     // File-list notifications are correlated by folder, not a unique request ID. One list at a time per TS connection.
     private val listPermit = Semaphore(1, true)
     private val lifecycle = Any()

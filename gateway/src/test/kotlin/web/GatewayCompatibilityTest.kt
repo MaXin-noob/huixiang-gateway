@@ -19,6 +19,7 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.test.*
+import web.websocket.parseVoiceFrame
 
 /** Offline protocol contract: actual Netty, no external TS, auth-provider or microphone traffic. */
 class GatewayCompatibilityTest {
@@ -142,6 +143,16 @@ class GatewayCompatibilityTest {
             sockets.forEach { runCatching { it.abort() } }
             engine.stop(100,1000)
         }
+    }
+
+    @Test fun uplinkVoiceParserAcceptsCodec4and5IncludingStop() {
+        val speech = assertNotNull(parseVoiceFrame(byteArrayOf(1,4,7,8)))
+        assertEquals(4, speech.codec)
+        assertContentEquals(byteArrayOf(7,8),speech.opus)
+        val stop = assertNotNull(parseVoiceFrame(byteArrayOf(1,5)))
+        assertEquals(5, stop.codec)
+        assertTrue(stop.opus.isEmpty())
+        for (bad in listOf(byteArrayOf(),byteArrayOf(1),byteArrayOf(1,3),byteArrayOf(2,4,0,1))) assertNull(parseVoiceFrame(bad))
     }
 
     @Test fun downlinkVoiceAndStopKeepWireFormat() {

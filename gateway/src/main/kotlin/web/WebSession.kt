@@ -3,11 +3,8 @@ package web
 import web.security.Limits
 import web.session.*
 
-import tsproto.ChannelEdits
 import tsproto.Command
-import tsproto.Commands
 import tsproto.ChatHistory
-import tsproto.Crypto
 import tsproto.FileTransfer
 import tsproto.Identity
 import tsproto.Json
@@ -17,14 +14,12 @@ import tsproto.TsClient
 import tsproto.MyTsVoiceIdentity
 import java.io.OutputStream
 import java.nio.file.Path
-import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -71,67 +66,19 @@ class WebSession(
         private const val DOWN_VOICE = 2
 
         internal const val NO_PERMISSION = "2568"
-        private const val WRONG_CHANNEL_PASSWORD = "781"
-        private const val LEVEL_TOO_LOW = "519"
-        private const val IDENTITY_ONLINE = "521"
-        private const val CONNECT_FAILED_BANNED = "3329" // connect_failed_banned
-        private const val BAN_FLOODING = "3331" // ban_flooding
+        internal const val WRONG_CHANNEL_PASSWORD = "781"
+        internal const val LEVEL_TOO_LOW = "519"
+        internal const val IDENTITY_ONLINE = "521"
+        internal const val CONNECT_FAILED_BANNED = "3329" // connect_failed_banned
+        internal const val BAN_FLOODING = "3331" // ban_flooding
 
-        /**
-         * 服务器横幅的共享缓存：键是横幅地址（gfx url）的稳定哈希，所以同一张横幅在不同标签页、不同刷新之间
-         * 都是同一个地址——浏览器能命中缓存，网关也不必每次向 TeamSpeak 重下一遍（实测一张横幅可达 2.9MB）。
-         */
-        private data class CachedBanner(val bytes: ByteArray, val type: String)
-        private const val BANNER_CACHE_BYTES = 64L * 1024 * 1024
-        private val bannerCache = object : LinkedHashMap<String, CachedBanner>(16, 0.75f, true) {}
-        private var bannerCacheBytes = 0L
-
-        /** 横幅地址的稳定键：地址不变则键不变；服务器换图（地址变）自然就是新地址、新键。 */
-        fun bannerCacheKey(gfx: String): String =
-            MessageDigest.getInstance("SHA-256").digest(gfx.toByteArray()).joinToString("") { "%02x".format(it) }.take(32)
-
-        /** 路由与磁盘缓存只接受 [bannerCacheKey] 产出的 32 位小写十六进制键。 */
-        fun isValidBannerKey(key: String): Boolean = BannerDiskCache.isValidKey(key)
-
-        /**
-         * 路由取用：已缓存的横幅字节与内容类型（没有则 null）。
-         * 内存未命中时读磁盘缓存并回填内存；磁盘读失败只记警告，返回 null。
-         */
-        fun cachedBanner(key: String): Pair<ByteArray, String>? = cachedBanner(key, BannerDiskCache.cacheDir())
-
-        internal fun cachedBanner(key: String, cacheDir: Path): Pair<ByteArray, String>? {
-            if (!isValidBannerKey(key)) return null
-            synchronized(bannerCache) { bannerCache[key] }?.let { return it.bytes to it.type }
-            val disk = BannerDiskCache.read(cacheDir, key) ?: return null
-            putBannerInMemory(key, CachedBanner(disk.bytes, disk.type))
-            return disk.bytes to disk.type
-        }
-
-        private fun putBannerInMemory(key: String, b: CachedBanner) {
-            synchronized(bannerCache) {
-                bannerCache[key]?.let { bannerCacheBytes -= it.bytes.size }
-                bannerCache[key] = b
-                bannerCacheBytes += b.bytes.size
-                val entries = bannerCache.entries.iterator()
-                while ((bannerCache.size > 32 || bannerCacheBytes > BANNER_CACHE_BYTES) && entries.hasNext()) {
-                    val entry = entries.next()
-                    bannerCacheBytes -= entry.value.bytes.size
-                    entries.remove()
-                }
-            }
-        }
-
-        /** 下载成功后同时写内存与磁盘；磁盘写失败只记警告，不影响内存缓存。 */
-        internal fun rememberBanner(
-            key: String,
-            bytes: ByteArray,
-            type: String,
-            cacheDir: Path = BannerDiskCache.cacheDir(),
-        ) {
-            if (!isValidBannerKey(key)) return
-            putBannerInMemory(key, CachedBanner(bytes, type))
-            BannerDiskCache.write(cacheDir, key, bytes, type)
-        }
+        fun bannerCacheKey(gfx: String): String = SessionBannerCache.bannerCacheKey(gfx)
+        fun isValidBannerKey(key: String): Boolean = SessionBannerCache.isValidBannerKey(key)
+        fun cachedBanner(key: String): Pair<ByteArray, String>? = SessionBannerCache.cachedBanner(key)
+        internal fun cachedBanner(key: String, cacheDir: Path): Pair<ByteArray, String>? =
+            SessionBannerCache.cachedBanner(key, cacheDir)
+        internal fun rememberBanner(key: String, bytes: ByteArray, type: String, cacheDir: Path = BannerDiskCache.cacheDir()) =
+            SessionBannerCache.rememberBanner(key, bytes, type, cacheDir)
 
         /**
          * Avatar image addresses are opened by `<img>`, which cannot send the file token as a header, so the address
@@ -174,11 +121,11 @@ class WebSession(
 
     internal val model = ServerModel()
     /** Channels whose description we've already asked for (the plain channellist doesn't carry it). */
-    private val descRequested = HashSet<Int>()
+    internal val descRequested = HashSet<Int>()
 
     /** 最近的服务器事件（进入 / 离开 / 切换频道），最多保留 100 条，供「服务器事件」面板补历史。 */
-    private val recentEvents = ArrayDeque<Map<String, Any>>()
-    private var ownEnterLogged = false
+    internal val recentEvents = ArrayDeque<Map<String, Any>>()
+    internal var ownEnterLogged = false
     private val pushTimer = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "web-push").apply { isDaemon = true }
     }
@@ -211,7 +158,7 @@ class WebSession(
     internal val avatarId = UUID.randomUUID().toString().replace("-", "")
 
     /** The tab's myTeamSpeak account: independent of [client], so it survives leaving a server. */
-    private val account = AccountSession(
+    internal val account = AccountSession(
         push = { sink.text(it) },
         fileToken = fileId,
         log = { log("account: $it") },
@@ -256,13 +203,13 @@ class WebSession(
      * The password of the channel we were dropped into on connecting. It cannot go into [channelPasswords] yet —
      * the channel has no id until the server says which one we are in — so it waits here and [onCommand] files it.
      */
-    @Volatile private var pendingChannelPassword = ""
+    @Volatile internal var pendingChannelPassword = ""
 
     /**
      * Screen and camera streams: the talking part of them only. The pictures are WebRTC, straight between the tab
      * and the other end; this just carries the commands and session descriptions, and mends the latter.
      */
-    private val streams = StreamBridge(
+    internal val streams = StreamBridge(
         sendCommand = { cmd -> client?.sendCommand(cmd) },
         push = { json -> sink.text(json) },
         ownId = { model.ownClientId },
@@ -273,8 +220,16 @@ class WebSession(
         private set
     @Volatile internal var ft: FileTransfer? = null
         private set
+    /** Test-only injection into an idle local fixture, never an HTTP/WS API. */
+    @Synchronized
+    internal fun installFixtureTransfer(transfer: FileTransfer) {
+        check(!closed && client == null && ft == null)
+        ft = transfer
+    }
+
     /** Exact MyTS proof supplied to the current voice connection; prevents stale account callbacks. */
-    @Volatile private var voiceIdentityForClient: MyTsVoiceIdentity? = null
+    @Volatile internal var voiceIdentityForClient: MyTsVoiceIdentity? = null
+        private set
 
     /** The downloaded ts3image banner, and its content type; null until it is in (or unless it is an https one). */
     @Volatile internal var banner: ByteArray? = null
@@ -292,7 +247,6 @@ class WebSession(
      */
     @Volatile private var owned: TsClient? = null
     @Volatile internal var phase = Phase.IDLE
-        private set
     @Volatile internal var error: String? = null
     @Volatile internal var address = ""
         private set
@@ -320,7 +274,6 @@ class WebSession(
     internal var disconnect: Map<String, Any?>? = null
         private set
     internal var joinError: String? = null
-        private set
 
     @Synchronized
     fun connect(host: String, port: Int, nickname: String, password: String, identityText: String?, channel: String = "", channelPassword: String = "", guest: Boolean = false, cloudIdentityId: String? = null, recovery: Long? = null, expectedUid: String? = null) {
@@ -499,39 +452,7 @@ class WebSession(
     fun rename(name: String) = renameImpl(name)
 
     /** 页面打开「服务器事件」面板时，补一份本会话已经看到的事件（实时事件另外单独推送）。 */
-    fun requestServerEvents() {
-        sink.text(Json.write(mapOf("t" to "serverEvents", "items" to recentEvents.toList())))
-    }
-
-    private fun channelLabel(id: Int): String = model.channels[id]?.name ?: if (id > 0) "#$id" else ""
-
-    /** 记一条服务器事件并实时推给页面；[recentEvents] 保留最近 100 条给面板补历史。 */
-    private fun pushServerEvent(
-        ev: String,
-        name: String,
-        channel: String = "",
-        from: String = "",
-        to: String = "",
-        reason: Int = 0,
-        reasonMsg: String = "",
-        invoker: String = "",
-    ) {
-        val item = linkedMapOf<String, Any>(
-            "t" to "serverEvent",
-            "ev" to ev,
-            "name" to name,
-            "channel" to channel,
-            "from" to from,
-            "to" to to,
-            "reason" to reason,
-            "reasonMsg" to reasonMsg,
-            "invoker" to invoker,
-            "time" to System.currentTimeMillis(),
-        )
-        recentEvents.addLast(item)
-        while (recentEvents.size > 100) recentEvents.removeFirst()
-        sink.text(Json.write(item))
-    }
+    fun requestServerEvents() = requestServerEventsImpl()
 
     /**
      * 前端要看某人的资料卡：单独问一次服务器（clientinfo 能拿到平台/版本/地区/描述；权限不足时会回 2568），
@@ -593,10 +514,6 @@ class WebSession(
 
     fun banClient(clid: Int, seconds: Int, reason: String) = banClientImpl(clid, seconds, reason)
 
-
-
-
-
     /** One Opus frame from the browser's microphone: handed to the server as it is. */
     fun voice(codec: Int, opus: ByteArray) {
         if (!inputMuted && phase == Phase.CONNECTED) client?.sendVoice(codec, opus)
@@ -628,7 +545,7 @@ class WebSession(
     //
     // 文件在服务器的频道文件区里（`ftgetfilelist` / `ftinitdownload` 的 cid + 虚拟路径），不在网关磁盘上，
     // 也不在浏览器缓存里。这是有意的：安卓 App 和 TeamSpeak 官方客户端读的是同一批文件，网页这边只是
-    // 多开一个查看和取用的入口。**只读**——上传、删除、改名都不做，那些动的是服务器上的东西。
+    // 多开一个查看、取用和管理的入口；权限由 TeamSpeak 服务端判断。
     //
     // 字节不走 WebSocket：一帧上限 64 KB，一个大文件要拆成上千帧，重组和流控都得自己写。所以命令走
     // WS（[listFiles]），字节走 HTTP（[downloadFile]，由 Gateway.kt 的 /files/download 调用，令牌
@@ -646,10 +563,6 @@ class WebSession(
 
     fun updateServerPassword(password: String) = updateServerPasswordImpl(password)
 
-
-
-
-
     // ====== Web-only 直播（LiveKit）：网关只签 token、记谁在播，媒体不经过这里 ======
 
     /** 当前标签页所在的房间名（服务器 + 频道）；不在服务器/频道里时为空。 */
@@ -666,7 +579,6 @@ class WebSession(
 
     /** 主播停止推流（或切频道/掉线）：撤销登记并广播。 */
     fun webLiveStop() = webLiveStopImpl()
-
 
     /**
      * 把频道 [cid] 里 [path] 这一层的内容推给标签页。立刻返回：列表要等服务器答，所以在 [listPool] 上跑，
@@ -706,7 +618,6 @@ class WebSession(
     /** 把频道 [cid] 的 [path] 改名为同目录下的 [newName]，返回新的完整路径。目标已存在时抛 [FileTransfer.FILE_EXISTS]。阻塞。 */
     fun renameFile(cid: Int, path: String, newName: String): String = renameFileImpl(cid, path, newName)
 
-
     /**
      * Someone's server avatar, downloaded through the connection's file transfer on channel 0 and remembered here.
      * Null when the person has none, or their avatar file is gone: the tab then falls back to their myTeamSpeak
@@ -714,11 +625,8 @@ class WebSession(
      */
     fun avatar(clientId: Int): Pair<ByteArray, String>? = avatarImpl(clientId)
 
-
-
     /** 传输失败的原因，说人话。错误码是服务器自己的，见 tsproto 的 [FileTransfer]。 */
     fun fileError(e: Throwable): String = fileErrorImpl(e)
-
 
     fun close() {
         closed = true
@@ -746,238 +654,11 @@ class WebSession(
         dirty.set(true)
     }
 
-
     // ====== What the server says ======
 
-    override fun onConnected(clientId: Int) {
-        phase = Phase.CONNECTED
-        error = null
-        val c = client
-        // The groups (for their icons) and the rest of the server's own details; a refusal just leaves them out.
-        listOf("servergrouplist", "channelgrouplist", "servergetvariables").forEachIndexed { i, cmd ->
-            c?.sendCommand(Commands.build(cmd, "return_code" to "quiet-$i"))
-        }
-        syncMutes()
-        dirty.set(true)
+    override fun onConnected(clientId: Int) = onConnectedImpl(clientId)
 
-        // Both optional identity publications are fetched off the TeamSpeak thread. Capture the exact MyTS
-        // identity used in this connection so a delayed response can never publish a different account's data.
-        val myTsIdentity = voiceIdentityForClient
-        if (c != null && myTsIdentity != null) {
-            val isCurrentMyTsConnection = {
-                client === c &&
-                    c.state == TsClient.State.CONNECTED &&
-                    voiceIdentityForClient === myTsIdentity &&
-                    account.voiceIdentity() === myTsIdentity
-            }
-            account.sendVoiceData { data ->
-                if (isCurrentMyTsConnection()) c.sendMyTsData(data)
-            }
-            account.sendVoiceChatTag { payload ->
-                if (isCurrentMyTsConnection()) {
-                    c.sendMyTsChatTag(payload)
-                } else {
-                    log("$address: myTeamSpeak chat tag sync skipped (STALE_CONNECTION)")
-                }
-            }
-        } else {
-            log("$address: myTeamSpeak chat tag sync skipped (NO_VOICE_IDENTITY)")
-        }
-    }
-
-    override fun onCommand(cmd: Command) {
-        // 文件传输的应答也走这条命令流，先让 FileTransfer 挑走它的，剩下的才进模型
-        ft?.onCommand(cmd)
-        when (cmd.name) {
-            // 服务器事件：记录谁进来 / 离开 / 切换频道（在 model.apply 之前读，才能拿到移动前的旧频道）。
-            "notifycliententerview" -> for (g in cmd.groups) {
-                if (g["client_type"] == "1") continue
-                val id = g["clid"]?.toIntOrNull() ?: continue
-                val ctid = g["ctid"]?.toIntOrNull() ?: continue
-                val cfid = g["cfid"]?.toIntOrNull() ?: 0
-                if (cfid > 0) continue // 换频道由 notifyclientleftview 记成 move，避免重复
-                val who = g["client_nickname"] ?: model.clients[id]?.nickname ?: "Client $id"
-                pushServerEvent("enter", who, channel = channelLabel(ctid))
-            }
-            "notifyclientmoved" -> for (g in cmd.groups) {
-                if (g["client_type"] == "1") continue
-                val id = g["clid"]?.toIntOrNull() ?: continue
-                val to = g["ctid"]?.toIntOrNull() ?: continue
-                val who = if (id == model.ownClientId) nickname
-                else (model.clients[id]?.nickname ?: g["client_nickname"] ?: "Client $id")
-                val fromCh = model.clients[id]?.channel ?: 0
-                pushServerEvent(
-                    "move", who,
-                    from = channelLabel(fromCh), to = channelLabel(to),
-                    reason = g["reasonid"]?.toIntOrNull() ?: 0, invoker = g["invokername"] ?: "",
-                )
-            }
-            "notifyclientleftview" -> for (g in cmd.groups) {
-                if (g["client_type"] == "1") continue
-                val id = g["clid"]?.toIntOrNull() ?: continue
-                val target = g["ctid"]?.toIntOrNull() ?: 0
-                val reason = g["reasonid"]?.toIntOrNull() ?: 0
-                val who = if (id == model.ownClientId) nickname
-                else (model.clients[id]?.nickname ?: g["client_nickname"] ?: "Client $id")
-                val invoker = g["invokername"] ?: ""
-                if (target > 0 && reason in listOf(0, 1, 4)) {
-                    val fromCh = model.clients[id]?.channel ?: 0
-                    pushServerEvent(
-                        "move", who,
-                        from = channelLabel(fromCh), to = channelLabel(target),
-                        reason = reason, invoker = invoker,
-                    )
-                } else {
-                    pushServerEvent(
-                        "leave", who,
-                        reason = reason, reasonMsg = g["reasonmsg"] ?: "", invoker = invoker,
-                    )
-                }
-            }
-            // Everyone on the server, not only the people in our own channel.
-            "channellistfinished" -> {
-                client?.sendCommand("channelsubscribeall")
-                if (!ownEnterLogged && model.ownClientId > 0) {
-                    val ch = model.clients[model.ownClientId]?.channel ?: 0
-                    if (ch > 0) {
-                        ownEnterLogged = true
-                        pushServerEvent("enter", nickname, channel = channelLabel(ch))
-                    }
-                }
-                // The server's plain channellist carries no channel_description, so ask for each channel's
-                // description once; it comes back as notifychanneledited and the model stores it.
-                for (ch in model.channels.values) {
-                    if (!descRequested.add(ch.id)) continue
-                    client?.sendCommand(Commands.build("channelgetdescription", "cid" to ch.id))
-                }
-            }
-            "notifychannelcreated" -> client?.sendCommand(Commands.build("channelsubscribe", "cid" to cmd["cid"]))
-            "notifytextmessage" -> {
-                val from = cmd["invokerid"]?.toIntOrNull() ?: 0
-                val person = model.clients[from]
-                val mode = cmd["targetmode"]?.toIntOrNull() ?: 2
-                val ownId = model.ownClientId
-                val targetId = cmd["target"]?.toIntOrNull() ?: 0
-                // 频道消息（targetmode 2）的回显里没有 target：频道就是「己方当前频道」。
-                // 协议层也是这么认定的（proto/Chat.kt 的 here = model.ownClient?.channel）。
-                val channel = if (mode == 2) {
-                    model.ownClient?.channel ?: targetId
-                } else {
-                    targetId
-                }
-                // 私聊双方按「对方 uid」配对：clientId 断线重连会变，uid 不会变。
-                val fromUid = cmd["invokeruid"].orEmpty().ifEmpty { person?.uid.orEmpty() }
-                val peerUid = if (mode == 1) {
-                    if (from == ownId) model.clients[targetId]?.uid.orEmpty() else fromUid
-                } else ""
-                val peerName = if (mode == 1) {
-                    if (from == ownId) model.clients[targetId]?.nickname.orEmpty() else cmd["invokername"].orEmpty()
-                } else ""
-                val text = cmd["msg"].orEmpty()
-                val time = System.currentTimeMillis()
-                // 频道消息进历史：网关订阅了所有频道，离线期间别人说的话这里收不到，所以它只是「网关看到过的那一段」
-                if (mode == 2 && channel > 0 && serverKey.isNotEmpty()) {
-                    history.append(
-                        serverKey,
-                        channel,
-                        ChannelHistory.Line(time, from, cmd["invokername"].orEmpty(), cmd["invokeruid"].orEmpty(), text),
-                    )
-                }
-                sink.text(
-                    Json.write(
-                        mapOf(
-                            "t" to "chat",
-                            "from" to from,
-                            "name" to cmd["invokername"].orEmpty(),
-                            "channel" to channel,
-                            "mode" to mode,
-                            "text" to text,
-                            "time" to time,
-                            "avatar" to (person?.avatar ?: ""),
-                            "avatarName" to (person?.avatarName ?: ""),
-                            "myTeamSpeakAvatar" to (person?.myTeamSpeakAvatar ?: ""),
-                            "fromUid" to fromUid,
-                            "peerUid" to peerUid,
-                            "peerName" to peerName,
-                            "mine" to (ownId != 0 && from == ownId),
-                        )
-                    )
-                )
-            }
-            // 有人戳了戳我：把发起人转给页面弹提示（不进聊天记录，和官方客户端一致）。
-            "notifyclientpoke" -> {
-                sink.text(
-                    Json.write(
-                        mapOf(
-                            "t" to "poke",
-                            "from" to (cmd["invokerid"]?.toIntOrNull() ?: 0),
-                            "name" to cmd["invokername"].orEmpty(),
-                            "uid" to cmd["invokeruid"].orEmpty(),
-                            "msg" to cmd["msg"].orEmpty(),
-                        )
-                    )
-                )
-            }
-            "error" -> {
-                val id = cmd["id"]
-                val rc = cmd["return_code"]
-                // 带 return_code 的是某一条命令的应答（文件传输、静默查询、频道管理），该由发命令的那一方处理：
-                // 空文件夹的 1281、没权限的 2568 都会这样回来，报到会话级就成了莫名其妙的红条
-                if (rc != null) {
-                    if (attempt != null && rc == "recover-$attempt" && id != null && id != "0") {
-                        joinError = channelFailure(id)
-                        dirty.set(true)
-                    }
-                    val setting = pendingServerOps.remove(rc)
-                    if (setting != null) {
-                        setting.complete(ServerOpResult(id.orEmpty(), cmd["msg"].orEmpty(), cmd["extra_msg"]))
-                    } else {
-                        handleOpResult(rc, id, cmd["msg"].orEmpty(), cmd["extra_msg"], cmd["cid"]?.toIntOrNull())
-                    }
-                } else if (id != null && id != "0") {
-                    error = errorText(id, cmd["msg"].orEmpty(), cmd["extra_msg"])
-                    dirty.set(true)
-                    log("$address: server error $id ${cmd["msg"]}")
-                }
-            }
-            // 某人的资料卡：只认我们主动问过的那条应答（return_code=person-<clid>），
-            // 把服务器愿意公开的字段转给前端补全（版本、平台、地区、在线时长、描述）。
-            "clientinfo", "clientvariables" -> {
-                val rc = cmd["return_code"].orEmpty()
-                if (rc.startsWith("person-")) {
-                    for (g in cmd.groups) {
-                        val id = g["clid"]?.toIntOrNull() ?: continue
-                        sink.text(
-                            Json.write(
-                                mapOf(
-                                    "t" to "person",
-                                    "id" to id,
-                                    "description" to g["client_description"].orEmpty(),
-                                    "country" to g["client_country"].orEmpty(),
-                                    "platform" to g["client_platform"].orEmpty(),
-                                    "version" to g["client_version"].orEmpty(),
-                                    "connectionTime" to (g["client_connection_start_time"]?.toLongOrNull() ?: 0L),
-                                    "userTag" to userTagText(g["client_user_tag"]),
-                                )
-                            )
-                        )
-                    }
-                }
-            }
-        }
-        if (model.apply(cmd)) dirty.set(true)
-        // 连上时被直接丢进某个频道的话，密码到这里才有频道 id 可挂
-        if (pendingChannelPassword.isNotEmpty()) {
-            val own = model.ownChannel?.id ?: 0
-            if (own > 0) {
-                channelPasswords.putIfAbsent(own, Crypto.hashPassword(pendingChannelPassword))
-                pendingChannelPassword = ""
-            }
-        }
-        maybeFetchBanner()
-        // After the model, which also reads these (the streaming flag): the bridge only relays, it hides nothing.
-        streams.onCommand(cmd)
-    }
+    override fun onCommand(cmd: Command) = onCommandImpl(cmd)
 
     override fun onVoice(voice: TsClient.Voice) {
         // An empty frame is "stopped talking": the tab needs to know, so it cancels the tail of the last one.
@@ -1012,26 +693,6 @@ class WebSession(
         owned?.close()
     }
 
-    internal fun errorText(id: String, msg: String, extra: String?): String {
-        // 519 的 extra_msg 是「需要的安全等级」这个数字，已在下面用掉，不再当补充说明重复显示。
-        val hint = extra?.trim()?.takeIf { it.isNotEmpty() && id != LEVEL_TOO_LOW }
-        val base = when (id) {
-            WRONG_CHANNEL_PASSWORD -> "频道密码不正确"
-            NO_PERMISSION -> if (msg.isBlank()) "没有权限执行这个操作" else "没有权限执行这个操作（$msg）"
-            // The server wants a stronger identity than the one this tab has: it has to be raised, which takes a while.
-            LEVEL_TOO_LOW -> {
-                val level = extra?.toIntOrNull() ?: 0
-                "该服务器要求身份安全等级 $level，当前身份等级不够。请让本站在服务端提升身份后重试"
-            }
-            IDENTITY_ONLINE -> "这个身份已经在服务器上登录了（同一个身份不能同时在线两次）"
-            CONNECT_FAILED_BANNED -> "你已被该服务器封禁，连接被拒绝。常见原因是本站共享的出口 IP 或本机匿名身份触发了服务器风控"
-            BAN_FLOODING -> "连接被该服务器按「洪泛」临时封禁（flood ban），通常是连接或查询过于频繁，请稍等一段时间再试"
-            else -> msg.ifBlank { "服务器返回错误 $id" }
-        }
-        // 服务器在错误里附带的额外说明（例如「N 秒后可重试」）也展示出来，不让用户猜。
-        return if (hint != null) "$base（服务器提示：$hint）" else base
-    }
-
     private fun fail(text: String) {
         phase = Phase.IDLE
         error = text
@@ -1055,17 +716,11 @@ class WebSession(
         }
     }
 
-
-
-
-
     /**
      * 频道 / 身份组 / 服务器的图标文件：id 对应的 /icon_<id> 在服务器自己的文件区（channel 0），
      * 和头像走同一条文件传输。id 在 1..999 是 TeamSpeak 内置图标、没有文件，前端自己画。
      * 服务器没开文件传输或没有这个图标时返回 null，前端退回默认图标。
      */
     fun icon(id: Long): Pair<ByteArray, String>? = iconImpl(id)
-
-
 
 }

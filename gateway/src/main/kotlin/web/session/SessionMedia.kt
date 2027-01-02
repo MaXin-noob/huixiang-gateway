@@ -6,6 +6,8 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import web.*
+import java.nio.file.Path
+import java.security.MessageDigest
 import web.WebSession.AvatarInfo
 import web.WebSession.CachedAvatar
 import web.WebSession.Companion.MAX_BANNER_BYTES
@@ -133,4 +135,64 @@ internal fun WebSession.iconImpl(id: Long): Pair<ByteArray, String>? {
     val type = Pictures.type(bytes, svgAllowed = true) ?: return null
     rememberAvatar(key, CachedAvatar(bytes, type.mime))
     return bytes to type.mime
+}
+
+/** Existing process-wide banner memory/disk cache; one owner and unchanged cache limits. */
+internal object SessionBannerCache {
+    /**
+     * 服务器横幅的共享缓存：键是横幅地址（gfx url）的稳定哈希，所以同一张横幅在不同标签页、不同刷新之间
+     * 都是同一个地址——浏览器能命中缓存，网关也不必每次向 TeamSpeak 重下一遍（实测一张横幅可达 2.9MB）。
+     */
+    private data class CachedBanner(val bytes: ByteArray, val type: String)
+    private const val BANNER_CACHE_BYTES = 64L * 1024 * 1024
+    private val bannerCache = object : LinkedHashMap<String, CachedBanner>(16, 0.75f, true) {}
+    private var bannerCacheBytes = 0L
+
+    /** 横幅地址的稳定键：地址不变则键不变；服务器换图（地址变）自然就是新地址、新键。 */
+    fun bannerCacheKey(gfx: String): String =
+        MessageDigest.getInstance("SHA-256").digest(gfx.toByteArray()).joinToString("") { "%02x".format(it) }.take(32)
+
+    /** 路由与磁盘缓存只接受 [bannerCacheKey] 产出的 32 位小写十六进制键。 */
+    fun isValidBannerKey(key: String): Boolean = BannerDiskCache.isValidKey(key)
+
+    /**
+     * 路由取用：已缓存的横幅字节与内容类型（没有则 null）。
+     * 内存未命中时读磁盘缓存并回填内存；磁盘读失败只记警告，返回 null。
+     */
+    fun cachedBanner(key: String): Pair<ByteArray, String>? = cachedBanner(key, BannerDiskCache.cacheDir())
+
+    internal fun cachedBanner(key: String, cacheDir: Path): Pair<ByteArray, String>? {
+        if (!isValidBannerKey(key)) return null
+        synchronized(bannerCache) { bannerCache[key] }?.let { return it.bytes to it.type }
+        val disk = BannerDiskCache.read(cacheDir, key) ?: return null
+        putBannerInMemory(key, CachedBanner(disk.bytes, disk.type))
+        return disk.bytes to disk.type
+    }
+
+    private fun putBannerInMemory(key: String, b: CachedBanner) {
+        synchronized(bannerCache) {
+            bannerCache[key]?.let { bannerCacheBytes -= it.bytes.size }
+            bannerCache[key] = b
+            bannerCacheBytes += b.bytes.size
+            val entries = bannerCache.entries.iterator()
+            while ((bannerCache.size > 32 || bannerCacheBytes > BANNER_CACHE_BYTES) && entries.hasNext()) {
+                val entry = entries.next()
+                bannerCacheBytes -= entry.value.bytes.size
+                entries.remove()
+            }
+        }
+    }
+
+    /** 下载成功后同时写内存与磁盘；磁盘写失败只记警告，不影响内存缓存。 */
+    internal fun rememberBanner(
+        key: String,
+        bytes: ByteArray,
+        type: String,
+        cacheDir: Path = BannerDiskCache.cacheDir(),
+    ) {
+        if (!isValidBannerKey(key)) return
+        putBannerInMemory(key, CachedBanner(bytes, type))
+        BannerDiskCache.write(cacheDir, key, bytes, type)
+    }
+
 }

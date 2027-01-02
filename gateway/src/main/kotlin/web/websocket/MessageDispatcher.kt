@@ -1,52 +1,8 @@
 package web.websocket
 
-import tsproto.FileTransfer
 import tsproto.Json
-import io.ktor.http.HttpHeaders
-import io.ktor.http.HttpMethod
-import io.ktor.http.HttpStatusCode
-import io.ktor.server.application.Application
-import io.ktor.server.application.ApplicationCall
-import io.ktor.server.application.install
-import io.ktor.server.engine.embeddedServer
-import io.ktor.server.netty.Netty
-import io.ktor.server.plugins.cors.routing.CORS
-import io.ktor.server.plugins.origin
-import io.ktor.server.request.contentLength
 import io.ktor.server.request.path
-import io.ktor.server.request.receive
-import io.ktor.server.request.receiveStream
-import io.ktor.server.request.receiveText
-import io.ktor.server.response.header
-import io.ktor.server.response.respond
-import io.ktor.server.response.respondBytes
-import io.ktor.server.response.respondFile
-import io.ktor.server.response.respondText
 import io.ktor.server.routing.delete
-import io.ktor.server.routing.get
-import io.ktor.server.routing.post
-import io.ktor.server.routing.routing
-import io.ktor.server.websocket.WebSockets
-import io.ktor.server.websocket.webSocket
-import io.ktor.websocket.CloseReason
-import io.ktor.websocket.Frame
-import io.ktor.websocket.close
-import io.ktor.websocket.readBytes
-import io.ktor.websocket.readText
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
-import org.slf4j.LoggerFactory
-import java.io.File
-import java.net.InetAddress
-import java.net.URI
-import java.security.MessageDigest
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
-import io.ktor.server.routing.Route
 import web.*
 import web.gatewayLog as log
 import web.security.*
@@ -242,14 +198,17 @@ private fun onStream(session: WebSession, m: Map<*, *>) {
     }
 }
 
-/** Binary frames: voice only, up. */
+/** Binary frames: voice only, up. Empty payload means stop talking. */
+internal data class UplinkVoice(val codec: Int, val opus: ByteArray)
+
+internal fun parseVoiceFrame(bytes: ByteArray): UplinkVoice? {
+    if (bytes.size < 2 || bytes[0].toInt() != 1) return null
+    val codec = bytes[1].toInt()
+    if (codec != 4 && codec != 5) return null
+    return UplinkVoice(codec, bytes.copyOfRange(2, bytes.size))
+}
+
 internal fun onBinary(session: WebSession, bytes: ByteArray) {
-    if (bytes.size < 2) return
-    when (bytes[0].toInt()) {
-        1 -> {
-            val codec = bytes[1].toInt()
-            if (codec != 4 && codec != 5) return
-            session.voice(codec, bytes.copyOfRange(2, bytes.size))
-        }
-    }
+    val voice = parseVoiceFrame(bytes) ?: return
+    session.voice(voice.codec, voice.opus)
 }
