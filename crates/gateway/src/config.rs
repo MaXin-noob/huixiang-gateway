@@ -42,13 +42,14 @@ impl Config {
             .unwrap_or_else(|| "chat-history".into());
         let banner_cache =
             crate::storage::banner::cache_dir(read("BANNER_CACHE_DIR").as_deref(), Some(&history));
+        let configured = |k| read(k).is_some_and(|s| !s.trim().is_empty());
         let auth_db = read("AUTH_DB_PATH")
+            .filter(|s| !s.trim().is_empty())
             .or_else(|| {
-                ((read("GITHUB_CLIENT_ID").is_some() || read("MAPAY_APPID").is_some())
-                    && read("AUTH_ENCRYPTION_KEY").is_some())
+                ((configured("GITHUB_CLIENT_ID") || configured("MAPAY_APPID"))
+                    && configured("AUTH_ENCRYPTION_KEY"))
                 .then(|| "/opt/huixiang/data/auth.db".to_owned())
             })
-            .filter(|s| !s.trim().is_empty())
             .map(|s| PathBuf::from(s.trim()));
         let rtc = crate::rtc::provider::Provider::from_source(&read)?;
         Ok(Self {

@@ -225,3 +225,33 @@ fn allowlist_cannot_bypass_host_or_port_validation() {
     assert!(!target_rejected("ts6.xinmouren.cn", 9987, &addrs, &allow));
     assert!(target_rejected("172.17.0.1", 9987, &addrs, &allow));
 }
+
+#[test]
+fn production_layout_uses_legacy_paths_and_empty_db_override_falls_back() {
+    use std::path::Path;
+    let cfg = Config::from_source(|k| match k {
+        "CHAT_HISTORY_DIR" => Some("/data/chat-history".into()),
+        "AUTH_DB_PATH" => Some("  ".into()),
+        "GITHUB_CLIENT_ID" | "AUTH_ENCRYPTION_KEY" => Some("fixture".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(cfg.chat_history, Path::new("/data/chat-history"));
+    assert_eq!(cfg.banner_cache, Path::new("/data/banner-cache"));
+    assert_eq!(
+        cfg.auth_db.as_deref(),
+        Some(Path::new("/opt/huixiang/data/auth.db"))
+    );
+}
+
+#[test]
+fn blank_account_provider_and_blank_db_are_disabled() {
+    let cfg = Config::from_source(|k| match k {
+        "GITHUB_CLIENT_ID" | "AUTH_ENCRYPTION_KEY" | "MAPAY_APPID" | "AUTH_DB_PATH" => {
+            Some(String::new())
+        }
+        _ => None,
+    })
+    .unwrap();
+    assert!(cfg.auth_db.is_none());
+}

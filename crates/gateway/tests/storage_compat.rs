@@ -426,6 +426,7 @@ fn optional_kotlin_storage_roundtrip() {
         return;
     };
     let p = Path::new(&dir);
+    let deploy_layout = std::env::var("STAGE12_STORAGE_LAYOUT").as_deref() == Ok("1");
     let mut a = AuthStore::open(&p.join("auth.db")).unwrap();
     let b = a.get_binding(42).unwrap().unwrap();
     assert_eq!(b.github_login, "kotlin-fixture");
@@ -459,7 +460,11 @@ fn optional_kotlin_storage_roundtrip() {
         .upsert_binding(&binding(99, "rust-created", &[99, 10], 4000, None))
         .unwrap();
     drop(other);
-    let mut h = History::open(Some(p.join("history")));
+    let mut h = History::open(Some(p.join(if deploy_layout {
+        "chat-history"
+    } else {
+        "history"
+    })));
     assert_eq!(
         texts(&mut h, "ts.example", 7, 0, 10),
         ["Kotlin 中文 fixture"]
@@ -471,7 +476,11 @@ fn optional_kotlin_storage_roundtrip() {
         line(history::now_ms(), "Rust 中文 fixture"),
     );
     drop(h);
-    let mut c = BannerCache::new(Some(p.join("banner")));
+    let mut c = BannerCache::new(Some(p.join(if deploy_layout {
+        "banner-cache"
+    } else {
+        "banner"
+    })));
     let k = banner::key("kotlin-banner-fixture");
     assert_eq!(c.read(&k), Some(entry(vec![0, 255, 42, 128], "image/png")));
     c.write(

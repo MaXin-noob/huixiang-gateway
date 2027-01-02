@@ -1,7 +1,8 @@
 # Independent cross-language validation of four real synthetic Rust HTTP token responses.
 from pathlib import Path
+from kotlin_baseline import baseline_dir
 import os,sys,subprocess,json,hashlib,hmac,base64,struct,shutil
-RUST=Path(__file__).resolve().parents[2];HERE=Path(sys.argv[1]).resolve().parent;OLD=RUST.parent/'网关';assert subprocess.check_output(['git','-C',str(OLD),'rev-parse','HEAD'],text=True).strip()=='09e2024e83900512cef22ca5e81367865803335c'
+RUST=Path(__file__).resolve().parents[2];HERE=Path(sys.argv[1]).resolve().parent;OLD=baseline_dir();assert subprocess.check_output(['git','-C',str(OLD),'rev-parse','HEAD'],text=True).strip()=='09e2024e83900512cef22ca5e81367865803335c'
 flags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0
 # Synthetic test values; not real auth credentials.
 lk={'LIVEKIT_URL':'wss://rtc.fixture.invalid','LIVEKIT_API_KEY':'fixture-lk-key','LIVEKIT_API_SECRET':'fixture-lk-secret-not-real'};vo={'VOLC_RTC_APP_ID':'0123456789abcdef01234567','VOLC_RTC_APP_KEY':'fixture-volc-key-not-real'}

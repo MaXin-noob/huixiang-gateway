@@ -1,7 +1,8 @@
 # Windows local synthetic HTTP/WS process benchmark. 3 independent paired rounds; no TS or external account/RTC connections.
 from pathlib import Path
+from kotlin_baseline import baseline_dir
 import os,sys,subprocess,socket,time,json,struct,base64,hashlib,statistics as st,http.client,ctypes as c,ctypes.wintypes as w,shutil,math
-RUST=Path(__file__).resolve().parents[2];ROOT=RUST.parent;OLD=ROOT/'网关';HERE=RUST/'target'/'stage11-resource';HERE.mkdir(parents=True,exist_ok=True)
+RUST=Path(__file__).resolve().parents[2];ROOT=RUST.parent;OLD=baseline_dir();HERE=RUST/'target'/'stage11-resource';HERE.mkdir(parents=True,exist_ok=True)
 assert os.name=='nt'; assert subprocess.check_output(['git','-C',str(OLD),'rev-parse','HEAD'],text=True).strip()=='09e2024e83900512cef22ca5e81367865803335c'
 smoke='--smoke' in sys.argv;run=HERE/(('smoke-' if smoke else 'benchmark-')+time.strftime('%Y%m%d-%H%M%S'));run.mkdir();flags=subprocess.CREATE_NO_WINDOW
 k=c.WinDLL('kernel32',use_last_error=True);papi=c.WinDLL('psapi',use_last_error=True)

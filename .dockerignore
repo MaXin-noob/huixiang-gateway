@@ -1,11 +1,34 @@
-target
-.git
-.env
-.env.*
-data
-chat-history
-banner-cache
-*.sqlite*
-*.db
-*.wav
-*.log
+# Deny all host data by default, including legacy Gradle output, env files,
+# VCS, test captures, local account databases, config exports and recordings.
+**
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!LICENSE
+!NOTICE.md
+!crates/
+!crates/gateway/
+!crates/gateway/Cargo.toml
+!crates/gateway/src/
+!crates/gateway/src/**
+!crates/tsproto/
+!crates/tsproto/Cargo.toml
+!crates/tsproto/src/
+!crates/tsproto/src/**
+!crates/tsproto/LICENSE
+!crates/tsproto/NOTICE.md
+!deploy/
+!deploy/entrypoint.sh
+!deploy/license-inventory.py
+!crates/gateway/tests/
+!crates/gateway/tests/storage_compat.rs
+
+# Fail closed even if local secrets were placed among source files.
+**/.env*
+**/*.env
+**/*.sqlite*
+**/*.db*
+**/*.pem
+**/*.key
+**/*.log
+**/*.wav

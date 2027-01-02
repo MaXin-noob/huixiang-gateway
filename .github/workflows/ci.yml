@@ -2,6 +2,8 @@ name: CI
 on:
   push:
   pull_request:
+permissions:
+  contents: read
 jobs:
   verify:
     strategy:
@@ -10,6 +12,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
       - uses: Swatinem/rust-cache@v2
       - run: node tests/compatibility/compare.mjs --fixtures
@@ -32,3 +37,33 @@ jobs:
             sleep 1
           done
           exit 1
+      - if: runner.os == 'Linux'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - if: runner.os == 'Linux'
+        name: Isolated Kotlin → Rust → Kotlin container and data rollback
+        timeout-minutes: 45
+        run: bash deploy/ci-rollback.sh
+      - if: runner.os == 'Linux' && github.event_name == 'push'
+        name: Archive verified candidate (never deploy)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          docker tag huixiang-gateway-rust:ci "huixiang-gateway-rust:$GITHUB_SHA"
+          docker save "huixiang-gateway-rust:$GITHUB_SHA" | gzip -1 > gateway-linux-amd64.tar.gz
+          sha256sum gateway-linux-amd64.tar.gz > gateway-linux-amd64.sha256
+          printf 'git=%s\nimage=%s\n' "$GITHUB_SHA" "$(docker image inspect --format '{{.Id}}' huixiang-gateway-rust:ci)" > gateway-linux-amd64.version
+      - if: runner.os == 'Linux' && github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gateway-linux-amd64-${{ github.sha }}
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/gateway-linux-amd64.tar.gz
+            ${{ runner.temp }}/gateway-linux-amd64.sha256
+            ${{ runner.temp }}/gateway-linux-amd64.version

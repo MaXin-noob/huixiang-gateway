@@ -2,8 +2,9 @@
 Rust account_stage9 separately exercises real WS frames to a local synthetic provider.
 """
 from pathlib import Path
+from kotlin_baseline import baseline_dir
 import re,subprocess
-old=Path(__file__).resolve().parents[2].parent/'网关'
+old=baseline_dir()
 rev='09e2024e83900512cef22ca5e81367865803335c'
 def source(file):
     return subprocess.check_output(['git','-C',str(old),'show',rev+':gateway/src/main/kotlin/web/'+file],encoding='utf-8')

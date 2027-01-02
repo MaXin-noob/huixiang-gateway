@@ -8,6 +8,8 @@ root=Path(__file__).resolve().parents[2]; runner=Path(__file__).resolve().parent
 out=root/'target/stage11-acceptance'/time.strftime('%Y%m%d-%H%M%S')
 out.mkdir(parents=True)
 env={k:v for k,v in os.environ.items() if not k.upper().startswith(('STAGE','KOTLIN_','MYTS_','MATRIX_','RTC_','GITHUB_CLIENT','MAPAY_','LIVEKIT_','VOLC_','AUTH_','ACCOUNT_','LIVE_PROVIDER','WEB_','ALLOWED_','ACCESS_TOKEN','CHAT_HISTORY','BANNER_CACHE','HUIXIANG_','HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NODE_USE_ENV_PROXY'))}
+if 'HUIXIANG_KOTLIN_BASELINE_DIR' in os.environ:
+    env['HUIXIANG_KOTLIN_BASELINE_DIR']=os.environ['HUIXIANG_KOTLIN_BASELINE_DIR']
 env.update(PYTHONUTF8='1',CARGO_NET_OFFLINE='true',NO_PROXY='127.0.0.1,localhost')
 flag=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0
 c=['--offline','--locked','-j','2']
