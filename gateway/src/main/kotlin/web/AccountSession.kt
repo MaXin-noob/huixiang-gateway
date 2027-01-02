@@ -166,26 +166,28 @@ class AccountSession(
             try {
                 val auth = MyTsAccount()
                 val fresh = auth.login(address, password, otp.trim(), deviceId)
-                if (closed) {
-                    fresh.syncKey?.fill(0)
-                    return@submit
+                synchronized(this@AccountSession) {
+                    if (closed) {
+                        fresh.syncKey?.fill(0)
+                        return@submit
+                    }
+                    syncedIdentities = emptyList()
+                    identitiesLoading = true
+                    identitiesError = null
+                    session = fresh
+                    username = fresh.username
+                    this.email = fresh.email.ifBlank { address }
+                    avatarUrl = ""
+                    error = null
+                    voiceIdentity = try {
+                        MyTsVoiceIdentity.fromSession(fresh)
+                    } catch (e: Exception) {
+                        log("voice identity unavailable: ${e.message}")
+                        null
+                    }
+                    phase = "signedIn"
+                    pushAccount()
                 }
-                syncedIdentities = emptyList()
-                identitiesLoading = true
-                identitiesError = null
-                session = fresh
-                username = fresh.username
-                this.email = fresh.email.ifBlank { address }
-                avatarUrl = ""
-                error = null
-                voiceIdentity = try {
-                    MyTsVoiceIdentity.fromSession(fresh)
-                } catch (e: Exception) {
-                    log("voice identity unavailable: ${e.message}")
-                    null
-                }
-                phase = "signedIn"
-                pushAccount()
                 loadIdentities(fresh)
                 loadProfile(fresh)
                 loadBookmarks(fresh)
@@ -297,27 +299,29 @@ class AccountSession(
                     log("resume rejected: session invalid")
                     return@submit
                 }
-                if (closed) {
-                    restored.syncKey?.fill(0)
-                    return@submit
+                synchronized(this@AccountSession) {
+                    if (closed) {
+                        restored.syncKey?.fill(0)
+                        return@submit
+                    }
+                    syncedIdentities = emptyList()
+                    identitiesLoading = true
+                    identitiesError = null
+                    session = restored
+                    username = restored.username
+                    email = restored.email
+                    avatarUrl = ""
+                    error = null
+                    voiceIdentity = try {
+                        MyTsVoiceIdentity.fromSession(restored)
+                    } catch (e: Exception) {
+                        log("voice identity unavailable: ${e.message}")
+                        null
+                    }
+                    phase = "signedIn"
+                    log("resume signed in")
+                    pushAccount()
                 }
-                syncedIdentities = emptyList()
-                identitiesLoading = true
-                identitiesError = null
-                session = restored
-                username = restored.username
-                email = restored.email
-                avatarUrl = ""
-                error = null
-                voiceIdentity = try {
-                    MyTsVoiceIdentity.fromSession(restored)
-                } catch (e: Exception) {
-                    log("voice identity unavailable: ${e.message}")
-                    null
-                }
-                phase = "signedIn"
-                log("resume signed in")
-                pushAccount()
                 loadIdentities(restored)
                 loadProfile(restored)
                 loadBookmarks(restored)
@@ -381,7 +385,7 @@ class AccountSession(
             sidePool.execute {
                 try {
                     val data = MyTsAccount().voiceData(current)
-                    if (session === current && data != null) use(data)
+                    if (!closed && session === current && data != null) use(data)
                 } catch (e: Exception) {
                     log("voice metadata unavailable: ${e.message}")
                 }
@@ -425,7 +429,9 @@ class AccountSession(
         }
     }
 
+    @Synchronized
     fun close() {
+        if (closed) return
         closed = true
         session?.syncKey?.fill(0)
         session = null

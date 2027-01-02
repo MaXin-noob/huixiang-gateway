@@ -1,31 +1,27 @@
 package web.websocket
 
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
-import web.*
 import web.security.Limits
 
+/** One atomic decision for global + per-IP limits, with an idempotent connection lease. */
 internal object ConnectionLimiter {
-    private val openTotal = AtomicInteger(0)
-    private val openPerIp = ConcurrentHashMap<String, AtomicInteger>()
-    
-    fun acquire(ip: String): Boolean {
-        if (openTotal.incrementAndGet() > Limits.TOTAL) {
-            openTotal.decrementAndGet()
-            return false
+    private val byIp = mutableMapOf<String, Int>()
+    private var total = 0
+    class Lease internal constructor(private val ip: String) : AutoCloseable {
+        private var released = false
+        override fun close(): Unit = synchronized(ConnectionLimiter) {
+            if (released) return@synchronized
+            released = true
+            val remaining = (byIp[ip] ?: 1) - 1
+            if (remaining == 0) byIp.remove(ip) else byIp[ip] = remaining
+            total--
         }
-        val n = openPerIp.computeIfAbsent(ip) { AtomicInteger(0) }
-        if (n.incrementAndGet() > Limits.PER_IP) {
-            n.decrementAndGet()
-            openTotal.decrementAndGet()
-            return false
-        }
-        return true
     }
-    
-    fun release(ip: String) {
-        openTotal.decrementAndGet()
-        openPerIp[ip]?.let { if (it.decrementAndGet() <= 0) openPerIp.remove(ip, it) }
+    @Synchronized fun acquire(ip: String): Lease? {
+        val count = byIp[ip] ?: 0
+        if (total >= Limits.TOTAL || count >= Limits.PER_IP) return null
+        byIp[ip] = count + 1
+        total++
+        return Lease(ip)
     }
-    
+    @Synchronized fun active(): Int = total
 }

@@ -53,6 +53,8 @@ class WebSession(
     interface Sink {
         fun text(json: String)
         fun binary(bytes: ByteArray)
+        /** Flush voice queued for the previous TS connection. */
+        fun resetVoice() {}
     }
 
     enum class Phase { IDLE, CONNECTING, CONNECTED }
@@ -114,10 +116,13 @@ class WebSession(
         /** 一次下载最多这么大。服务器自己也有配额，这里是个防滥用的天花板，也防止一个请求把浏览器撑爆。 */
         const val MAX_FILE_BYTES = 1L shl 30 // 1 GiB
 
-        fun byFile(id: String): WebSession? = fileSessions[id]
+        fun byFile(id: String): WebSession? = fileSessions[id]?.takeUnless { it.closed }
 
-        fun byAvatar(id: String): WebSession? = avatars[id]
+        fun byAvatar(id: String): WebSession? = avatars[id]?.takeUnless { it.closed }
     }
+
+    internal val lifecycle = SessionLifecycle()
+    private val closed get() = lifecycle.closed
 
     internal val model = ServerModel()
     /** Channels whose description we've already asked for (the plain channellist doesn't carry it). */
@@ -130,18 +135,10 @@ class WebSession(
         Thread(r, "web-push").apply { isDaemon = true }
     }
     internal val dirty = AtomicBoolean(false)
+    internal fun timerTerminated(): Boolean = pushTimer.isTerminated
 
-    /** 频道管理操作的应答跟踪：一批命令共用一个 return_code，全部成功或出现错误时回页面一条 chanOp。 */
-    internal val opSeq = AtomicInteger(0)
-    internal val pendingOps = ConcurrentHashMap<String, OpState>()
-
-    /**
-     * 新建频道时选了头像的那批操作：频道图标是权限 `i_icon_id`，得等 `channelcreate` 应答带回新频道的 `cid`
-     * 后，再补一条 `channeladdperm`。这里按 return_code 记下待设的图标 id，见 [handleOpResult]。
-     */
-    internal val pendingCreateIcons = ConcurrentHashMap<String, Long>()
-
-    internal class OpState(val label: String, var remaining: Int, var failed: Boolean = false)
+    /** Channel and member operations share a bounded, connection-owned timeout tracker. */
+    internal val pendingOperations = PendingOperations()
 
     /** 服务器设置命令（serveredit）的应答跟踪；与频道管理、文件传输的 return_code 分开。 */
     internal val serverOpSeq = AtomicInteger(0)
@@ -159,7 +156,7 @@ class WebSession(
 
     /** The tab's myTeamSpeak account: independent of [client], so it survives leaving a server. */
     internal val account = AccountSession(
-        push = { sink.text(it) },
+        push = { if (!closed) sink.text(it) },
         fileToken = fileId,
         log = { log("account: $it") },
         onSignedIn = { rememberNow() },
@@ -168,7 +165,7 @@ class WebSession(
 
     /** The tab's cloud chat over Matrix; shares [account]'s myTeamSpeak session, so it needs a signed-in account. */
     private val cloudChat = CloudChatSession(
-        push = { sink.text(it) },
+        push = { if (!closed) sink.text(it) },
         log = { log("cloud: $it") },
         myTsSession = { account.chatSession() },
         username = { account.chatUsername() },
@@ -189,9 +186,8 @@ class WebSession(
      * wait behind an upload either — hence a pool of its own rather than one thread shared with the bytes. Two is
      * the whole point: a folder opens in the panel while another is still closing.
      */
-    internal val listPool = Executors.newFixedThreadPool(2) { r ->
-        Thread(r, "web-file-list").apply { isDaemon = true }
-    }
+    internal val listPool = SessionLifecycle.pool(2, 16, "web-file-list")
+    internal val bannerPool = SessionLifecycle.pool(1, 2, "web-banner")
 
     /**
      * Channel passwords, by channel id, hashed the way joining hashes them (the tab only ever sends the plain
@@ -209,6 +205,9 @@ class WebSession(
      * Screen and camera streams: the talking part of them only. The pictures are WebRTC, straight between the tab
      * and the other end; this just carries the commands and session descriptions, and mends the latter.
      */
+    internal val liveRoomState = SessionLiveRoom()
+    internal var liveRegistration: Pair<String, LiveKit.Publisher>? = null
+
     internal val streams = StreamBridge(
         sendCommand = { cmd -> client?.sendCommand(cmd) },
         push = { json -> sink.text(json) },
@@ -240,12 +239,13 @@ class WebSession(
 
     /** The gfx address the current [banner] belongs to: when the server changes it, the cache goes stale. */
     @Volatile internal var lastBannerUrl: String? = null
+    private var bannerRevision = 0L
+    private var bannerControl: FileTransfer.DownloadControl? = null
 
     /**
      * The last [TsClient] this session made. Kept apart from [client] because a connection that ends by itself
      * (a kick, the network going away) clears that field, and its thread still has to be let go.
      */
-    @Volatile private var owned: TsClient? = null
     @Volatile internal var phase = Phase.IDLE
     @Volatile internal var error: String? = null
     @Volatile internal var address = ""
@@ -256,13 +256,17 @@ class WebSession(
     @Volatile internal var nickname = ""
     @Volatile internal var inputMuted = false
     @Volatile internal var outputMuted = false
-    @Volatile private var closed = false
 
     init {
         fileSessions[fileId] = this
         avatars[avatarId] = this
         allSessions.add(this)
-        pushTimer.scheduleWithFixedDelay({ if (dirty.getAndSet(false)) push() }, PUSH_MS, PUSH_MS, TimeUnit.MILLISECONDS)
+        pushTimer.scheduleWithFixedDelay({
+            lifecycle.release("operation-timeout") {
+                synchronized(this) { if (!closed) expireChannelOperations() }
+            }
+            lifecycle.release("state-push") { if (!closed && dirty.getAndSet(false)) push() }
+        }, PUSH_MS, PUSH_MS, TimeUnit.MILLISECONDS)
     }
 
     // ====== What the tab asks for ======
@@ -321,7 +325,7 @@ class WebSession(
         lateinit var c: TsClient
         c = TsClient(object : TsClient.Listener {
             private fun current(block: WebSession.() -> Unit) = synchronized(this@WebSession) {
-                if (client === c) this@WebSession.block()
+                if (!closed && client === c) this@WebSession.block()
             }
             override fun onConnected(clientId: Int) = current { this.onConnected(clientId) }
             override fun onCommand(cmd: Command) = current { this.onCommand(cmd) }
@@ -329,8 +333,6 @@ class WebSession(
             override fun onPing(millis: Int) = current { this.onPing(millis) }
             override fun onDisconnected(reason: String?) = current { this.onDisconnected(reason) }
         }) { log("$address: $it") }
-        owned?.close()
-        owned = c
         client = c
         voiceIdentityForClient = myTsIdentity
         // 新连接新横幅：上一次的缓存作废，等 initserver 带来新地址再取
@@ -391,7 +393,9 @@ class WebSession(
      * 密码登录成功后把会话存进 [RememberedAccounts]，并把新 id 告诉浏览器（前端拿它换 HttpOnly cookie）。
      * 已有快照（比如这个标签页本来就是从 cookie 恢复来的）只更新内容，不重复下发 id。
      */
+    @Synchronized
     private fun rememberNow() {
+        if (closed) return
         val saved = account.remember() ?: return
         val existing = rememberedId
         if (existing != null && RememberedAccounts.contains(existing)) {
@@ -408,36 +412,122 @@ class WebSession(
 
     fun accountRemoveAvatar(): String? = account.removeAvatar()
 
+    /** Capture a single connection and validate completion under the same session lock. */
     @Synchronized
-    fun leave() {
-        disconnect = null
-        attempt = null
-        joinError = null
-        voiceUid = null
-        pendingChannelPassword = ""
-        channelPasswords.clear()
-        // 收尾过程中任何一步抛异常（历史上是 FileTransfer.onDisconnected 在连接已断开时抛
-        // "The connection closed"，栈经 leave()→close()→Gateway finally 冒出来），都不能让
-        // 剩下的清理（phase 复位、字段清空）被跳过——否则会留下一个「端口还开着、会话却卡住」的假死会话。
-        failPendingServerOps("连接已断开")
-        runCatching { webLiveStop() }
-        val c = client
-        client = null
-        voiceIdentityForClient = null
-        runCatching { streams.reset() }
-        if (c != null) runCatching { c.close() }
-        val transfer = ft
-        ft = null
-        if (transfer != null) runCatching { transfer.onDisconnected() }
-        serverKey = ""
-        phase = Phase.IDLE
-        error = null
-        dirty.set(true)
+    internal fun connectionLease(): SessionLifecycle.Lease = lifecycle.lease(client, ft)
+
+    @Synchronized
+    internal fun isCurrent(lease: SessionLifecycle.Lease): Boolean =
+        lifecycle.matches(lease, client, ft)
+
+    @Synchronized
+    internal fun commitCurrent(lease: SessionLifecycle.Lease, block: () -> Unit): Boolean {
+        if (!lifecycle.matches(lease, client, ft)) {
+            lifecycle.staleResults.incrementAndGet()
+            return false
+        }
+        block()
+        return true
     }
 
+    @Synchronized
+    internal fun commitClient(c: TsClient, block: () -> Unit): Boolean {
+        if (closed || client !== c) {
+            lifecycle.staleResults.incrementAndGet()
+            return false
+        }
+        block()
+        return true
+    }
+
+    internal data class BannerRequest(val lease: SessionLifecycle.Lease, val revision: Long, val url: String, val control: FileTransfer.DownloadControl)
+
+    @Synchronized
+    internal fun beginBannerRequest(url: String): BannerRequest {
+        lifecycle.release("replace-banner") { bannerControl?.cancel() }
+        bannerPool.queue.clear()
+        lastBannerUrl = url
+        banner = null
+        currentBannerKey = null
+        dirty.set(true)
+        val control = FileTransfer.DownloadControl()
+        bannerControl = control
+        return BannerRequest(connectionLease(), ++bannerRevision, url, control)
+    }
+
+    @Synchronized
+    internal fun isCurrentBanner(request: BannerRequest): Boolean =
+        isCurrent(request.lease) && bannerRevision == request.revision && lastBannerUrl == request.url
+
+    @Synchronized
+    internal fun commitBanner(request: BannerRequest, bytes: ByteArray, type: String, key: String, publish: Boolean = false): Boolean {
+        if (!isCurrentBanner(request)) {
+            lifecycle.staleResults.incrementAndGet()
+            return false
+        }
+        if (publish) SessionBannerCache.rememberMemory(key, bytes, type)
+        banner = bytes
+        bannerType = type
+        currentBannerKey = key
+        dirty.set(true)
+        return true
+    }
+
+    @Synchronized
+    fun leave() {
+        releaseConnection(abnormal = false, reason = null)
+    }
+
+    /** All detach paths share one sequence. Caller holds the session monitor; no network waits here. */
+    private fun releaseConnection(abnormal: Boolean, reason: String?) {
+        // Keep the exact refusal/recovery record before detaching the TS client.
+        val c = client
+        val transfer = ft
+        if (abnormal && c != null) {
+            disconnect = disconnectInfo(c.end, c.refusal, attempt != null)
+        } else {
+            disconnect = null
+            attempt = null
+            joinError = null
+            voiceUid = null
+        }
+        lifecycle.invalidate()
+        lifecycle.release("live") { webLiveStop() }
+        liveRoomState.update(null)
+        lifecycle.release("streams") { streams.reset() }
+        lifecycle.release("voice-queue") { sink.resetVoice() }
+        client = null
+        ft = null
+        voiceIdentityForClient = null
+        lifecycle.release("server-operations") { failPendingServerOps("连接已断开") }
+        pendingOperations.clear()
+        channelPasswords.clear()
+        pendingChannelPassword = ""
+        descRequested.clear()
+        recentEvents.clear()
+        ownEnterLogged = false
+        listPool.queue.clear()
+        bannerPool.queue.clear()
+        lifecycle.release("banner-cancel") { bannerControl?.cancel(disconnected = true) }
+        bannerControl = null
+        bannerRevision++
+        synchronized(avatarCache) { avatarCache.clear(); avatarCacheBytes = 0L }
+        banner = null
+        currentBannerKey = null
+        lastBannerUrl = null
+        serverKey = ""
+        model.clear()
+        phase = Phase.IDLE
+        error = if (abnormal) reason else null
+        dirty.set(!closed)
+        lifecycle.releaseConnection(c, transfer)
+    }
+
+    @Synchronized
     fun joinChannel(channelId: Int, password: String = "", recovery: Long? = null) = joinChannelImpl(channelId, password, recovery)
 
     /** A channel (targetmode 2) or a person (1): the same text the app sends. */
+    @Synchronized
     fun sendMessage(text: String, channelId: Int, clientId: Int) = sendMessageImpl(text, channelId, clientId)
 
     /**
@@ -449,9 +539,11 @@ class WebSession(
      */
     fun requestHistory(channel: Int, before: Long, limit: Int) = requestHistoryImpl(channel, before, limit)
 
+    @Synchronized
     fun rename(name: String) = renameImpl(name)
 
     /** 页面打开「服务器事件」面板时，补一份本会话已经看到的事件（实时事件另外单独推送）。 */
+    @Synchronized
     fun requestServerEvents() = requestServerEventsImpl()
 
     /**
@@ -459,26 +551,32 @@ class WebSession(
      * 只把服务器愿意公开的字段回给前端。
      * 用 return_code=person-<clid> 认这一条应答；服务器拒绝时不会带这个 return_code，前端就只看本地快照。
      */
+    @Synchronized
     fun personDetails(clid: Int) = personDetailsImpl(clid)
 
     /**
      * 戳一戳：给某个在线成员发一条 clientpoke。不要求自定义文案（[text] 为空时用一句默认的「戳了你一下」）。
      * 成功/失败按频道管理的同一套 op 回执（chanOp）回到页面，前端弹「戳一戳成功 / 失败：原因」。
      */
+    @Synchronized
     fun poke(clid: Int, text: String = "") = pokeImpl(clid, text)
 
+    @Synchronized
     fun setInputMuted(muted: Boolean) = setInputMutedImpl(muted)
 
+    @Synchronized
     fun setOutputMuted(muted: Boolean) = setOutputMutedImpl(muted)
 
     /**
      * 设置 / 取消暂离（含离开留言）。服务器确认后会用 notifyclientupdated 把 client_away
      * 推回来，模型更新后随快照带到前端；前端不本地记状态，一切以服务器为准。
      */
+    @Synchronized
     fun setAway(away: Boolean, message: String) = setAwayImpl(away, message)
 
     // ====== 频道管理：建 / 删 / 改 / 踢 / 封（权限由服务器判定，失败以中文回到页面） ======
 
+    @Synchronized
     fun createChannel(
         name: String,
         description: String,
@@ -493,6 +591,7 @@ class WebSession(
         iconId: Long?,
     ) = createChannelImpl(name, description, kind, password, newPassword, codec, quality, maxClients, parent, after, iconId)
 
+    @Synchronized
     fun editChannel(
         cid: Int,
         name: String?,
@@ -508,10 +607,13 @@ class WebSession(
         iconId: Long?,
     ) = editChannelImpl(cid, name, description, kind, password, newPassword, codec, quality, maxClients, parent, after, iconId)
 
+    @Synchronized
     fun deleteChannel(cid: Int) = deleteChannelImpl(cid)
 
+    @Synchronized
     fun kickClient(clid: Int, fromChannel: Boolean, reason: String) = kickClientImpl(clid, fromChannel, reason)
 
+    @Synchronized
     fun banClient(clid: Int, seconds: Int, reason: String) = banClientImpl(clid, seconds, reason)
 
     /** One Opus frame from the browser's microphone: handed to the server as it is. */
@@ -526,19 +628,26 @@ class WebSession(
     // ====== Streams: the talking part (the pictures go straight between the two ends) ======
 
     /** Start sharing: 1 camera, 2 screen, with the tab's own capture. */
+    @Synchronized
     fun streamShare(kind: Int, name: String, audio: Boolean) = streams.share(kind, name, audio)
 
+    @Synchronized
     fun streamStop() = streams.stopShare()
 
     /** Watch [streamer]: the stream id is asked from the server first, the join follows it. */
+    @Synchronized
     fun streamWatch(streamer: Int) = streams.watch(streamer)
 
+    @Synchronized
     fun streamUnwatch() = streams.unwatch()
 
+    @Synchronized
     fun streamShareOffer(viewer: Int, sdp: String) = streams.shareOffer(viewer, sdp)
 
+    @Synchronized
     fun streamAnswer(streamer: Int, sdp: String) = streams.answer(streamer, sdp)
 
+    @Synchronized
     fun streamCandidate(to: Int, candidate: String, mid: String?, mLine: Int?) = streams.candidate(to, candidate, mid, mLine)
 
     // ====== Files: the channel's own file area, which lives on the TeamSpeak server ======
@@ -569,15 +678,18 @@ class WebSession(
     internal fun liveRoomKey(): String? = liveRoomKeyImpl()
 
     /** 给同一房间的其他网页写一条事件；线程安全（sink 是 Channel）。 */
-    internal fun liveEmit(json: String) = liveEmitImpl(json)
+    internal fun liveEmit(room: String, json: String) = liveEmitImpl(room, json)
 
     /** 页面要一个进房 token；publish=true 是主播，false 是观众。厂商由 LiveProvider 决定。 */
+    @Synchronized
     fun liveToken(publish: Boolean): LiveKit.TokenResult = liveTokenImpl(publish)
 
     /** 主播开始推流：登记并广播给同频道。返回 null 表示成功。 */
+    @Synchronized
     fun webLiveStart(): String? = webLiveStartImpl()
 
     /** 主播停止推流（或切频道/掉线）：撤销登记并广播。 */
+    @Synchronized
     fun webLiveStop() = webLiveStopImpl()
 
     /**
@@ -629,24 +741,25 @@ class WebSession(
     fun fileError(e: Throwable): String = fileErrorImpl(e)
 
     fun close() {
-        closed = true
-        // 每一步都兜住异常：任何一条清理抛错都不该连累后面的注销与关停（否则会话会残留在
-        // allSessions / 文件会话表里，久了就成了泄漏和假死源）。
-        runCatching { fileSessions.remove(fileId) }
-        runCatching { avatars.remove(avatarId) }
-        runCatching { allSessions.remove(this) }
-        runCatching { account.close() }
-        runCatching { cloudChat.close() }
-        runCatching { leave() }
-        runCatching { owned?.close() }
-        owned = null
-        runCatching { pushTimer.shutdownNow() }
-        runCatching { listPool.shutdownNow() }
+        synchronized(this) {
+            if (!lifecycle.beginClose()) return
+            lifecycle.release("file-token") { fileSessions.remove(fileId, this) }
+            lifecycle.release("avatar-token") { avatars.remove(avatarId, this) }
+            lifecycle.release("registry") { allSessions.remove(this) }
+            releaseConnection(abnormal = false, reason = null)
+        }
+        lifecycle.release("account") { account.close() }
+        lifecycle.release("cloud-chat") { cloudChat.close() }
+        lifecycle.release("push-timer") { pushTimer.shutdownNow() }
+        lifecycle.release("file-list") { listPool.shutdownNow() }
+        lifecycle.release("banner-pool") { bannerPool.shutdownNow() }
     }
 
     /** Refused before anything was opened (a disallowed address, say): the tab shows it like any other failure. */
     @Synchronized
     fun reject(text: String, recovery: Long? = null) {
+        if (closed) return
+        releaseConnection(abnormal = false, reason = null)
         attempt = recovery
         disconnect = null
         error = text
@@ -661,6 +774,7 @@ class WebSession(
     override fun onCommand(cmd: Command) = onCommandImpl(cmd)
 
     override fun onVoice(voice: TsClient.Voice) {
+        if (closed) return
         // An empty frame is "stopped talking": the tab needs to know, so it cancels the tail of the last one.
         val head = byteArrayOf(DOWN_VOICE.toByte(), voice.codec.toByte(), (voice.clientId ushr 8).toByte(), voice.clientId.toByte())
         sink.binary(head + voice.data)
@@ -676,21 +790,10 @@ class WebSession(
         sink.text(Json.write(mapOf("t" to "pong", "v" to token, "recovery" to true)))
     }
 
+    @Synchronized
     override fun onDisconnected(reason: String?) {
-        val ended = client ?: return
-        disconnect = disconnectInfo(ended.end, ended.refusal, attempt != null)
-        phase = Phase.IDLE
-        client = null
-        runCatching { streams.reset() }
-        runCatching { webLiveStop() }
-        failPendingServerOps("连接已断开")
-        runCatching { ft?.onDisconnected() }
-        ft = null
-        error = reason
-        dirty.set(true)
-        // Ended by the server or the network: this instance is done with, so its thread can go now rather than
-        // waiting for the tab to close.
-        owned?.close()
+        if (closed || client == null) return
+        releaseConnection(abnormal = true, reason = reason)
     }
 
     private fun fail(text: String) {
@@ -702,18 +805,14 @@ class WebSession(
     // ====== Snapshots ======
 
     private fun push() {
-        val c = client
+        val lease = connectionLease()
+        val c = lease.client
         if (c == null) {
-            synchronized(this) { if (client == null) sink.text(snapshotText()) }
+            commitCurrent(lease) { sink.text(snapshotText()) }
             return
         }
-        // On the connection's own thread: that is where the model is written.
-        try {
-            c.post { synchronized(this) { if (client === c) sink.text(snapshotText()) } }
-        } catch (e: java.util.concurrent.RejectedExecutionException) {
-            // The connection was let go between reading the field and queueing: nothing to show anymore.
-            synchronized(this) { if (client == null) sink.text(snapshotText()) }
-        }
+        // TS thread owns model; the lease prevents a delayed push from a replaced connection.
+        c.post { commitCurrent(lease) { sink.text(snapshotText()) } }
     }
 
     /**

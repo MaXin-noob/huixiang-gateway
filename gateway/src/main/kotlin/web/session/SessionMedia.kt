@@ -1,6 +1,7 @@
 package web.session
 
 import tsproto.Pictures
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
@@ -18,34 +19,41 @@ import web.WebSession.Companion.cachedBanner
 import web.WebSession.Companion.rememberBanner
 
 internal fun WebSession.avatarImpl(clientId: Int): Pair<ByteArray, String>? {
-    val info = avatarInfo(clientId) ?: return null
+    val lease = connectionLease()
+    val transfer = lease.transfer ?: return null
+    val info = avatarInfo(lease, clientId) ?: return null
     val key = "${info.uid}|${info.flag}"
-    synchronized(avatarCache) { avatarCache[key] }?.let { return it.bytes to it.type }
-    val transfer = ft ?: return null
+    synchronized(this) {
+        if (!isCurrent(lease)) return null
+        synchronized(avatarCache) { avatarCache[key] }?.let { return it.bytes to it.type }
+    }
     for (path in Pictures.avatarFileNames(info.uid, info.avatarName)) {
+        if (!isCurrent(lease)) return null
         try {
             val bytes = transfer.download(0, path, Pictures.AVATAR_MAX_BYTES)
             val type = Pictures.type(bytes) ?: continue
-            rememberAvatar(key, CachedAvatar(bytes, type.mime))
+            if (!commitCurrent(lease) { rememberAvatar(key, CachedAvatar(bytes, type.mime)) }) return null
             return bytes to type.mime
-        } catch (e: Exception) {
-            // Try the next name: the server does not tell which of them it has.
+        } catch (_: Exception) {
+            // Try the next server-provided avatar filename while the same connection is valid.
         }
     }
     return null
 }
 
 /** The model is only safe to read on the connection's own thread, so ask it there and wait a moment. */
-private fun WebSession.avatarInfo(clientId: Int): AvatarInfo? {
-    val c = client ?: return null
+private fun WebSession.avatarInfo(lease: SessionLifecycle.Lease, clientId: Int): AvatarInfo? {
+    val c = lease.client ?: return null
     val answer = CompletableFuture<AvatarInfo?>()
     try {
         c.post {
-            val person = model.clients[clientId]
-            answer.complete(
-                if (person == null || person.avatar.isBlank()) null
-                else AvatarInfo(person.uid, person.avatarName, person.avatar)
-            )
+            if (!commitCurrent(lease) {
+                val person = model.clients[clientId]
+                answer.complete(
+                    if (person == null || person.avatar.isBlank()) null
+                    else AvatarInfo(person.uid, person.avatarName, person.avatar)
+                )
+            }) answer.complete(null)
         }
     } catch (_: RejectedExecutionException) {
         return null
@@ -74,44 +82,42 @@ private fun WebSession.rememberAvatar(key: String, avatar: CachedAvatar) {
 }
 
 /** 服务器换了横幅地址（或刚连上）：https 的直接给浏览器，ts3image 的走共享缓存，缓存缺失才后台拉字节。 */
-internal fun WebSession.maybeFetchBanner() {
+internal fun WebSession.maybeFetchBanner() = synchronized(this) {
+    if (lifecycle.closed) return@synchronized
     val url = model.serverVars["virtualserver_hostbanner_gfx_url"]?.trim().orEmpty()
-    if (url.isEmpty() || url == lastBannerUrl) return
-    lastBannerUrl = url
-    val f = ft ?: return
-    if (url.startsWith("https://", ignoreCase = true)) {
-        banner = null
-        currentBannerKey = null
-        dirty.set(true)
-        return
-    }
-    val pic = Pictures.channelPicture(url) ?: return
+    if (url == lastBannerUrl) return@synchronized
+    val request = beginBannerRequest(url)
+    val transfer = request.lease.transfer ?: return@synchronized
+    if (url.isEmpty() || url.startsWith("https://", ignoreCase = true)) return@synchronized
+    val pic = Pictures.channelPicture(url) ?: return@synchronized
     val key = bannerCacheKey(url)
-    // 其它标签页 / 上一次刷新已经下过同一张横幅：直接复用，省掉这次传输，也能立刻给浏览器地址。
-    cachedBanner(key)?.let { (bytes, type) ->
-        banner = bytes
-        bannerType = type
-        currentBannerKey = key
-        dirty.set(true)
-        log("$address: banner cache hit (key=$key, ${bytes.size} bytes)")
-        return
-    }
-    banner = null
-    currentBannerKey = null
-    Thread {
-        try {
-            val bytes = f.download(pic.cid, pic.path, MAX_BANNER_BYTES)
-            val type = bannerContentType(pic.name)
-            rememberBanner(key, bytes, type)
-            banner = bytes
-            bannerType = type
-            currentBannerKey = key
-            dirty.set(true)
-            log("$address: banner ${bytes.size} bytes (key=$key)")
-        } catch (e: Exception) {
-            log("$address: banner download failed: ${e.message}")
+    try {
+        bannerPool.execute {
+            if (!isCurrentBanner(request)) {
+                lifecycle.staleResults.incrementAndGet()
+                return@execute
+            }
+            try {
+                val cached = cachedBanner(key)
+                if (cached != null) {
+                    commitBanner(request, cached.first, cached.second, key)
+                    return@execute
+                }
+                val body = ByteArrayOutputStream()
+                transfer.download(pic.cid, pic.path, body, maxBytes = MAX_BANNER_BYTES, control = request.control)
+                val bytes = body.toByteArray()
+                val type = bannerContentType(pic.name)
+                // State and in-memory publication share the lease check. Disk I/O occurs outside the lock.
+                if (commitBanner(request, bytes, type, key, publish = true)) {
+                    BannerDiskCache.write(BannerDiskCache.cacheDir(), key, bytes, type)
+                }
+            } catch (e: Exception) {
+                if (isCurrentBanner(request)) log("banner download failed: ${e.javaClass.simpleName}")
+            }
         }
-    }.apply { isDaemon = true; name = "web-banner" }.start()
+    } catch (_: RejectedExecutionException) {
+        // Closing or superseded; a later server update can request again.
+    }
 }
 
 private fun WebSession.bannerContentType(name: String): String = when {
@@ -125,15 +131,17 @@ private fun WebSession.bannerContentType(name: String): String = when {
 internal fun WebSession.iconImpl(id: Long): Pair<ByteArray, String>? {
     val path = Pictures.iconFileName(id) ?: return null
     val key = "icon:$path"
-    synchronized(avatarCache) { avatarCache[key] }?.let { return it.bytes to it.type }
-    val transfer = ft ?: return null
+    val lease = connectionLease()
+    val transfer = lease.transfer ?: return null
+    synchronized(this) {
+        if (!isCurrent(lease)) return null
+        synchronized(avatarCache) { avatarCache[key] }?.let { return it.bytes to it.type }
+    }
     val bytes = try {
         transfer.download(0, path, Pictures.ICON_MAX_BYTES)
-    } catch (e: Exception) {
-        return null
-    }
+    } catch (_: Exception) { return null }
     val type = Pictures.type(bytes, svgAllowed = true) ?: return null
-    rememberAvatar(key, CachedAvatar(bytes, type.mime))
+    if (!commitCurrent(lease) { rememberAvatar(key, CachedAvatar(bytes, type.mime)) }) return null
     return bytes to type.mime
 }
 
@@ -181,6 +189,10 @@ internal object SessionBannerCache {
                 entries.remove()
             }
         }
+    }
+
+    internal fun rememberMemory(key: String, bytes: ByteArray, type: String) {
+        if (isValidBannerKey(key)) putBannerInMemory(key, CachedBanner(bytes, type))
     }
 
     /** 下载成功后同时写内存与磁盘；磁盘写失败只记警告，不影响内存缓存。 */

@@ -59,6 +59,11 @@ class FileTransfer internal constructor(
     }
 
     companion object {
+        private val globalTransfers = AtomicInteger()
+        private val globalWaiters = AtomicInteger()
+        internal fun globalActiveTransfers(): Int = globalTransfers.get()
+        internal fun globalPendingWaiters(): Int = globalWaiters.get()
+
         const val FILE_EXISTS = 2050
         const val FILE_NOT_FOUND = 2051
         const val WRONG_PASSWORD = 781
@@ -80,7 +85,8 @@ class FileTransfer internal constructor(
     // File-list notifications are correlated by folder, not a unique request ID. One list at a time per TS connection.
     private val listPermit = Semaphore(1, true)
     private val lifecycle = Any()
-    private val activeDownloads = mutableSetOf<DownloadControl>()
+    private val activeTransfers = mutableSetOf<DownloadControl>()
+    internal fun activeTransferCount(): Int = synchronized(lifecycle) { activeTransfers.size }
     @Volatile private var disconnected = false
 
     private fun nextId() = counter.updateAndGet { (it % 65535) + 1 }
@@ -100,8 +106,9 @@ class FileTransfer internal constructor(
 
     fun onDisconnected() {
         val (pending, downloads) = synchronized(lifecycle) {
+            if (disconnected) return
             disconnected = true
-            waiters.toList() to activeDownloads.toList()
+            waiters.toList() to activeTransfers.toList()
         }
         downloads.forEach { it.cancel(disconnected = true) }
         pending.forEach { it.result.completeExceptionally(Error("The connection closed")) }
@@ -113,6 +120,7 @@ class FileTransfer internal constructor(
         synchronized(lifecycle) {
             if (disconnected) throw Cancelled(disconnected = true)
             waiters.add(w)
+            globalWaiters.incrementAndGet()
         }
         val registration = control?.onCancel { w.result.completeExceptionally(control.reason()!!) }
         try {
@@ -131,7 +139,7 @@ class FileTransfer internal constructor(
             throw (cause as? Error) ?: Error(cause?.message ?: "failed")
         } finally {
             registration?.close()
-            waiters.remove(w)
+            if (waiters.remove(w)) globalWaiters.decrementAndGet()
         }
     }
 
@@ -223,14 +231,6 @@ class FileTransfer internal constructor(
         }
     }
 
-    private fun socket(port: Int): Socket {
-        val host = serverAddress() ?: throw Error("Not connected")
-        return Socket().apply {
-            connect(InetSocketAddress(host, portOverride ?: port), 10_000)
-            soTimeout = TRANSFER_MS
-        }
-    }
-
     /** Downloads [name] (a full path) from channel [cid]'s files; refused before reading when over [maxBytes]. */
     fun download(cid: Int, name: String, maxBytes: Long, cpw: String = ""): ByteArray {
         val out = ByteArrayOutputStream()
@@ -261,7 +261,7 @@ class FileTransfer internal constructor(
     ): Long {
         synchronized(lifecycle) {
             if (disconnected) throw Cancelled(disconnected = true)
-            activeDownloads.add(control)
+            if (activeTransfers.add(control)) globalTransfers.incrementAndGet()
         }
         var acquired = false
         var started: Start? = null
@@ -323,7 +323,7 @@ class FileTransfer internal constructor(
                 }
             }
             if (acquired) slots.release()
-            synchronized(lifecycle) { activeDownloads.remove(control) }
+            synchronized(lifecycle) { if (activeTransfers.remove(control)) globalTransfers.decrementAndGet() }
         }
     }
 
@@ -340,40 +340,72 @@ class FileTransfer internal constructor(
         cid: Int, name: String, input: java.io.InputStream, size: Long, cpw: String = "", overwrite: Boolean = false,
         progress: (done: Long, size: Long) -> Unit = { _, _ -> }, cancelled: () -> Boolean = { false },
     ) {
-        slots.acquire()
+        val control = DownloadControl()
+        synchronized(lifecycle) {
+            if (disconnected) throw Cancelled(disconnected = true)
+            if (activeTransfers.add(control)) globalTransfers.incrementAndGet()
+        }
+        var acquired = false
+        var started: Start? = null
+        var completed = false
+        // Closing a cancelled request body wakes the HTTP read; closing its own TCP socket wakes the TS write.
+        val inputCancel = control.onCancel { input.close() }
         try {
+            fun checkCancelled() {
+                control.check()
+                if (cancelled()) throw Cancelled()
+            }
+            while (!acquired) {
+                checkCancelled()
+                acquired = slots.tryAcquire(100, TimeUnit.MILLISECONDS)
+            }
+            checkCancelled()
             val s = start(
                 "ftinitupload",
                 listOf("name" to name, "cid" to cid, "cpw" to cpw, "size" to size, "overwrite" to if (overwrite) 1 else 0, "resume" to 0),
-                "notifystartupload",
+                "notifystartupload", control,
             )
-            socket(s.port).use { sock ->
-                val out = sock.getOutputStream()
-                out.write(s.key.toByteArray(Charsets.US_ASCII))
-                val buf = ByteArray(65536)
-                var done = 0L
-                progress(0, size)
-                while (done < size) {
-                    if (cancelled()) {
-                        if (s.serverftfid.isNotEmpty()) sendCommand(Commands.build("ftstop", "serverftfid" to s.serverftfid, "delete" to 1))
-                        throw Cancelled()
+            started = s
+            val host = serverAddress() ?: throw Cancelled(disconnected = true)
+            Socket().use { sock ->
+                control.onCancel { sock.close() }.use {
+                    checkCancelled()
+                    sock.connect(InetSocketAddress(host, portOverride ?: s.port), 10_000)
+                    sock.soTimeout = TRANSFER_MS
+                    val out = sock.getOutputStream()
+                    out.write(s.key.toByteArray(Charsets.US_ASCII))
+                    val buf = ByteArray(65536)
+                    var done = 0L
+                    progress(0, size)
+                    while (done < size) {
+                        checkCancelled()
+                        val n = input.read(buf, 0, minOf(buf.size.toLong(), size - done).toInt())
+                        checkCancelled()
+                        if (n <= 0) throw Error("The file ended early")
+                        out.write(buf, 0, n)
+                        done += n
+                        progress(done, size)
                     }
-                    val n = input.read(buf, 0, minOf(buf.size.toLong(), size - done).toInt())
-                    if (n < 0) throw Error("The file ended early")
-                    out.write(buf, 0, n)
-                    done += n
-                    progress(done, size)
-                }
-                out.flush()
-                sock.shutdownOutput()
-                // Wait for the server to close its side (it has everything then)
-                try {
-                    while (sock.getInputStream().read() >= 0) Unit
-                } catch (_: Exception) {
+                    checkCancelled()
+                    out.flush()
+                    sock.shutdownOutput()
+                    // Preserve the existing server-close wait, but do not report success after cancellation.
+                    try { while (sock.getInputStream().read() >= 0) checkCancelled() }
+                    catch (_: java.io.IOException) { checkCancelled() }
+                    checkCancelled()
                 }
             }
+            completed = true
+        } catch (e: Exception) {
+            control.check()
+            throw e
         } finally {
-            slots.release()
+            inputCancel.close()
+            if (!completed && !disconnected) started?.serverftfid?.takeIf { it.isNotEmpty() }?.let { id ->
+                runCatching { sendCommand(Commands.build("ftstop", "serverftfid" to id, "delete" to 1)) }
+            }
+            if (acquired) slots.release()
+            synchronized(lifecycle) { if (activeTransfers.remove(control)) globalTransfers.decrementAndGet() }
         }
     }
 

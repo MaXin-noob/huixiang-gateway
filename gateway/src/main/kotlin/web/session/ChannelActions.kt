@@ -7,7 +7,6 @@ import tsproto.Json
 import tsproto.ServerModel
 import tsproto.TsClient
 import web.*
-import web.WebSession.OpState
 
 internal fun WebSession.joinChannelImpl(channelId: Int, password: String = "", recovery: Long? = null) {
     if (recovery != null && recovery != attempt) return
@@ -59,10 +58,7 @@ internal fun WebSession.createChannelImpl(
         return
     }
     // 图标是频道权限 `i_icon_id`：先建频道，等应答带回服务器分配的新 cid，再补 channeladdperm。
-    val id = "chop-" + opSeq.incrementAndGet()
-    pendingOps[id] = OpState("创建频道", 1)
-    pendingCreateIcons[id] = iconId
-    c.sendCommand(Commands.build(create.name, *(create.params + ("return_code" to id)).toTypedArray()))
+    sendOp(c, "创建频道", listOf(create), iconId)
 }
 
 internal fun WebSession.editChannelImpl(
@@ -81,8 +77,8 @@ internal fun WebSession.editChannelImpl(
 ) {
     val c = client ?: return
     // 读 model 必须在连接自己的线程上（ServerModel 不是线程安全的）
-    c.post {
-        val ch = model.channels[cid] ?: return@post
+    c.post { commitClient(c) {
+        val ch = model.channels[cid] ?: return@commitClient
         val cur = ChannelEdits.settingsOf(ch)
         val s = cur.copy(
             name = name ?: cur.name,
@@ -101,15 +97,15 @@ internal fun WebSession.editChannelImpl(
         // edit() 只在换父级时才带 order；同一父级下的排序要单独发一次 channel_order。
         if (s.parent == ch.parent && s.after != cur.after) edits += ChannelEdits.reorder(ch, s.after)
         sendOp(c, "修改频道", edits)
-    }
+    } }
 }
 
 internal fun WebSession.deleteChannelImpl(cid: Int) {
     val c = client ?: return
-    c.post {
-        val ch = model.channels[cid] ?: return@post
+    c.post { commitClient(c) {
+        val ch = model.channels[cid] ?: return@commitClient
         sendOp(c, "删除频道", listOf(ChannelEdits.delete(ch)))
-    }
+    } }
 }
 
 private fun WebSession.kindOf(value: String, fallback: ChannelEdits.Kind): ChannelEdits.Kind = when (value) {
@@ -119,38 +115,40 @@ private fun WebSession.kindOf(value: String, fallback: ChannelEdits.Kind): Chann
     else -> fallback
 }
 
-/** 一批频道管理命令共用一个 return_code：全部成功、或任意一条失败时，回页面一条 chanOp。 */
-internal fun WebSession.sendOp(c: TsClient, label: String, edits: List<ChannelEdits.Edit>) {
+/** Logical operation ID stays stable for the browser; TS command acknowledgements have unique return codes. */
+internal fun WebSession.sendOp(c: TsClient, label: String, edits: List<ChannelEdits.Edit>, iconId: Long? = null, prefix: String = "chop") {
     if (edits.isEmpty()) return
-    val id = "chop-" + opSeq.incrementAndGet()
-    pendingOps[id] = OpState(label, edits.size)
-    for (e in edits) {
-        c.sendCommand(Commands.build(e.name, *(e.params + ("return_code" to id)).toTypedArray()))
+    commitClient(c) {
+        val ticket = pendingOperations.begin(lifecycle.generation, label, edits.size, iconId, prefix)
+        if (ticket == null) {
+            pushOp("busy-${System.nanoTime()}", label, false, "操作请求过多，请稍后重试")
+            return@commitClient
+        }
+        for ((e, code) in edits.zip(ticket.codes)) {
+            c.sendCommand(Commands.build(e.name, *(e.params + ("return_code" to code)).toTypedArray()))
+        }
     }
 }
 
-/** 频道管理命令的应答（带 return_code 的 error 帧）。[cid] 是 channelcreate 之类命令应答里带回的新频道 id。 */
 internal fun WebSession.handleOpResult(returnCode: String, errorId: String?, message: String, extra: String?, cid: Int? = null) {
-    val op = pendingOps[returnCode] ?: return
-    if (errorId == null || errorId == "0") {
-        // 新建频道且带了头像：拿到新 cid 后补一条 channeladdperm，仍用同一个 return_code，等它的应答再收尾。
-        val icon = pendingCreateIcons.remove(returnCode)
-        if (icon != null && icon > 0 && cid != null && cid > 0 && !op.failed) {
-            val e = ChannelEdits.iconPerm(cid, icon)
-            client?.sendCommand(Commands.build(e.name, *(e.params + ("return_code" to returnCode)).toTypedArray()))
-            return
+    val failure = errorId?.takeUnless { it == "0" }?.let { errorText(it,message,extra) }
+    when (val result = pendingOperations.accept(lifecycle.generation,returnCode,failure,cid)) {
+        is PendingOperations.Reply.Done -> publishOperation(result.result)
+        is PendingOperations.Reply.Icon -> {
+            val e = ChannelEdits.iconPerm(result.cid,result.iconId)
+            client?.sendCommand(Commands.build(e.name, *(e.params + ("return_code" to result.code)).toTypedArray()))
         }
-        op.remaining -= 1
-        if (op.remaining <= 0 && !op.failed) {
-            pendingOps.remove(returnCode)
-            pushOp(returnCode, op.label, true, null)
-        }
-    } else {
-        op.failed = true
-        pendingOps.remove(returnCode)
-        pendingCreateIcons.remove(returnCode)
-        pushOp(returnCode, op.label, false, errorText(errorId, message, extra))
+        null -> Unit
     }
+}
+
+internal fun WebSession.expireChannelOperations() {
+    pendingOperations.expire(lifecycle.generation).forEach { publishOperation(it) }
+}
+
+private fun WebSession.publishOperation(result: PendingOperations.Finished) {
+    if (result.error == PendingOperations.TIMEOUT) lifecycle.operationTimeouts.incrementAndGet()
+    pushOp(result.id,result.label,result.ok,result.error)
 }
 
 private fun WebSession.pushOp(id: String, label: String, ok: Boolean, err: String?) {
