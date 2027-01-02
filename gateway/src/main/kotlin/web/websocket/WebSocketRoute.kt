@@ -11,7 +11,7 @@ import io.ktor.websocket.Frame
 import io.ktor.websocket.close
 import io.ktor.websocket.readBytes
 import io.ktor.websocket.readText
-import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -34,11 +34,21 @@ internal fun Route.webSocketRoute(access: Access, history: ChannelHistory, authS
             close(CloseReason(CloseReason.Codes.TRY_AGAIN_LATER, "too many connections"))
             return@webSocket
         }
-        val out = Channel<Frame>(capacity = 256)
-        var sender: kotlinx.coroutines.Job? = null
+        val out = OutboundQueue()
+        var pump: OutboundPump? = null
         var ownedSession: WebSession? = null
         try {
-            sender = launch { for (f in out) send(f) }
+            pump = startOutbound(out, { frame -> send(frame) }) { writerStopped ->
+                log.info("slow websocket consumer: queue overflow, closing with 1013")
+                try {
+                    if (writerStopped) withTimeoutOrNull(1000) {
+                        close(CloseReason(CloseReason.Codes.TRY_AGAIN_LATER, "slow consumer"))
+                    }
+                } finally {
+                    // Wake receiver / terminate this session even if the peer never consumes the close frame.
+                    incoming.cancel(CancellationException("slow consumer"))
+                }
+            }
             // 浏览器若带着「记住我」cookie，就在这里把它换成账号快照；过期或未知的 id 当没带处理。
             val cookieId = call.request.cookies[ACCOUNT_COOKIE]
             val remembered = cookieId
@@ -50,14 +60,11 @@ internal fun Route.webSocketRoute(access: Access, history: ChannelHistory, authS
             val session = WebSession(
                 sink = object : WebSession.Sink {
                     override fun text(json: String) {
-                        out.trySend(Frame.Text(json))
+                        out.text(json)
                     }
 
-                    override fun binary(bytes: ByteArray) {
-                        // A full queue means this tab is not keeping up: dropping a voice frame is better than
-                        // letting the delay grow.
-                        out.trySend(Frame.Binary(true, bytes))
-                    }
+                    override fun binary(bytes: ByteArray) { out.binary(bytes) }
+                    override fun resetVoice() { out.resetVoice() }
                 },
                 // info 而不是 debug：连接、出错、每次串流的开合都在这里，出问题时这是唯一的现场
                 log = { log.info("[$ip] $it") },
@@ -73,7 +80,7 @@ internal fun Route.webSocketRoute(access: Access, history: ChannelHistory, authS
                     close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "unauthorized"))
                     return@webSocket
                 }
-                out.trySend(Frame.Text("""{"t":"ready"}"""))
+                out.text("""{"t":"ready"}""")
             }
             // 口令这一关过了，才把 cookie 记住的登录接上。
             session.resumeRemembered()
@@ -88,8 +95,8 @@ internal fun Route.webSocketRoute(access: Access, history: ChannelHistory, authS
             log.debug("[$ip] socket ended: ${e.message}")
         } finally {
             try { ownedSession?.close() } finally {
-                out.cancel()
-                sender?.cancel()
+                out.close()
+                pump?.cancel()
                 lease.close()
             }
         }
