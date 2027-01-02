@@ -12,6 +12,7 @@ import io.ktor.websocket.close
 import io.ktor.websocket.readBytes
 import io.ktor.websocket.readText
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -39,14 +40,18 @@ internal fun Route.webSocketRoute(access: Access, history: ChannelHistory, authS
         var ownedSession: WebSession? = null
         try {
             pump = startOutbound(out, { frame -> send(frame) }) { writerStopped ->
-                log.info("slow websocket consumer: queue overflow, closing with 1013")
+                var closeSent = false
                 try {
-                    if (writerStopped) withTimeoutOrNull(1000) {
-                        close(CloseReason(CloseReason.Codes.TRY_AGAIN_LATER, "slow consumer"))
+                    if (writerStopped) {
+                        closeSent = withTimeoutOrNull(1000) {
+                            close(CloseReason(CloseReason.Codes.TRY_AGAIN_LATER, "slow consumer"))
+                            true
+                        } ?: false
                     }
                 } finally {
-                    // Wake receiver / terminate this session even if the peer never consumes the close frame.
+                    // If the network writer cannot even send a close frame, abort this session rather than wait.
                     incoming.cancel(CancellationException("slow consumer"))
+                    if (!closeSent) this@webSocket.cancel(CancellationException("slow consumer"))
                 }
             }
             // 浏览器若带着「记住我」cookie，就在这里把它换成账号快照；过期或未知的 id 当没带处理。
@@ -92,12 +97,15 @@ internal fun Route.webSocketRoute(access: Access, history: ChannelHistory, authS
                 }
             }
         } catch (e: Exception) {
-            log.debug("[$ip] socket ended: ${e.message}")
+            log.debug("socket ended: ${e.javaClass.simpleName}")
         } finally {
             try { ownedSession?.close() } finally {
                 out.close()
                 pump?.cancel()
                 lease.close()
+                val lifecycle = ownedSession?.lifecycle
+                GatewayDiagnostics.recordClosed(out.stats(), lifecycle?.operationTimeouts?.get() ?: 0,
+                    lifecycle?.staleResults?.get() ?: 0, lifecycle?.releaseFailures?.get() ?: 0)
             }
         }
     }

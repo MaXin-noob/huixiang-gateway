@@ -1,6 +1,7 @@
 package web.session
 
 import tsproto.FileTransfer
+import web.GatewayDiagnostics
 import tsproto.TsClient
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
@@ -8,7 +9,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 /** Per-tab connection identity and resource cleanup coordinator. Mutations are under the WebSession monitor. */
-internal class SessionLifecycle(private val log: (String) -> Unit) {
+internal class SessionLifecycle {
     data class Lease(val generation: Long, val client: TsClient?, val transfer: FileTransfer?)
     @Volatile var generation = 0L
         private set
@@ -31,8 +32,8 @@ internal class SessionLifecycle(private val log: (String) -> Unit) {
     /** A failed cleanup step cannot prevent later steps. Never log potentially sensitive exception messages. */
     fun release(stage: String, block: () -> Unit) {
         try { block() } catch (e: Exception) {
-            val count = releaseFailures.incrementAndGet()
-            if (count == 1L || count % 100L == 0L) log("cleanup stage=$stage error=${e.javaClass.simpleName} count=$count")
+            releaseFailures.incrementAndGet()
+            GatewayDiagnostics.cleanupWarning(stage, e.javaClass.simpleName)
         }
     }
     fun releaseConnection(client: TsClient?, transfer: FileTransfer?) {

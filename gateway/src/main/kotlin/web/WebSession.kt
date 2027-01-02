@@ -121,7 +121,7 @@ class WebSession(
         fun byAvatar(id: String): WebSession? = avatars[id]?.takeUnless { it.closed }
     }
 
-    internal val lifecycle = SessionLifecycle(log)
+    internal val lifecycle = SessionLifecycle()
     private val closed get() = lifecycle.closed
 
     internal val model = ServerModel()
@@ -135,6 +135,7 @@ class WebSession(
         Thread(r, "web-push").apply { isDaemon = true }
     }
     internal val dirty = AtomicBoolean(false)
+    internal fun timerTerminated(): Boolean = pushTimer.isTerminated
 
     /** Channel and member operations share a bounded, connection-owned timeout tracker. */
     internal val pendingOperations = PendingOperations()
