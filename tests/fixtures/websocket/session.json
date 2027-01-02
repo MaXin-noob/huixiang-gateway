@@ -1,0 +1,70 @@
+{
+  "limits": {
+    "total": 96,
+    "per_ip": 4,
+    "max_frame_bytes": 65536,
+    "auth_ms": 5000,
+    "ping_ms": 20000,
+    "timeout_ms": 60000,
+    "unauthorized_close": 1008,
+    "overload_close": 1013
+  },
+  "samples": {
+    "auth": {
+      "send": {
+        "t": "auth",
+        "token": "test-token"
+      },
+      "receive": {
+        "t": "ready"
+      }
+    },
+    "bad_auth": {
+      "send": {
+        "t": "auth",
+        "token": "wrong"
+      },
+      "close": 1008
+    },
+    "ping": {
+      "send": {
+        "t": "ping",
+        "v": "probe"
+      },
+      "receive": {
+        "t": "pong",
+        "v": "probe",
+        "recovery": true
+      }
+    },
+    "invalid_json": "bad json",
+    "unknown": {
+      "t": "unknown"
+    },
+    "state_idle_keys": [
+      "t",
+      "phase",
+      "recovery",
+      "voiceUid",
+      "disconnect",
+      "joinError",
+      "error",
+      "address",
+      "nickname",
+      "serverName",
+      "welcome",
+      "ownId",
+      "ownChannel",
+      "inputMuted",
+      "outputMuted",
+      "away",
+      "awayMessage",
+      "clientCount",
+      "fileToken",
+      "avatarToken",
+      "webLive",
+      "server",
+      "tree"
+    ]
+  }
+}

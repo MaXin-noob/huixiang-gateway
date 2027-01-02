@@ -1,0 +1,32 @@
+import assert from 'node:assert/strict';
+import {pathToFileURL} from 'node:url';
+const [bundle,url,port]=process.argv.slice(2);
+assert.match(url,/^ws:\/\/127\.0\.0\.1:\d+\/ws$/);
+assert.ok(/^\d+$/.test(port)&&Number(port)>0&&Number(port)<65536);
+globalThis.window=globalThis;globalThis.document={hidden:false};
+const {Gateway}=await import(pathToFileURL(bundle).href);
+const states=[],ops=[],people=[],pokes=[],histories=[];
+const gw=new Gateway(url,'',{onState:s=>states.push(s),onChanOp:v=>ops.push(v),onPerson:v=>people.push(v),onPoke:v=>pokes.push(v),onServerEvents:v=>histories.push(v)});
+const wait=async(get,msg)=>{const end=Date.now()+7000;while(Date.now()<end){const v=get();if(v)return v;await new Promise(r=>setTimeout(r,5));}throw Error(msg);};
+const find=(tree,id)=>{for(const n of tree??[]){if(n.id===id)return n;const c=find(n.children,id);if(c)return c;}};
+const state=(pred,msg)=>wait(()=>states.findLast(pred),msg);
+const op=async(label,ok)=>{const v=await wait(()=>ops.shift(),label+' missing');assert.equal(v.label,label);assert.equal(v.ok,ok);return v;};
+try{
+ await gw.open();gw.connect({host:'127.0.0.1',port:Number(port),nickname:'guest',password:'',identity:null,guest:true});
+ await state(s=>s.phase==='connected'&&s.ownChannel===1,'connect');
+ gw.createChannel({name:'New Room',description:'Topic',kind:'semi',password:true,newPassword:'fixture-channel',codec:5,quality:8,maxClients:3,parent:1,after:2,iconId:99});
+ await op('创建频道',true);await state(s=>find(s.tree,10)?.iconId===99,'create');
+ gw.editChannel(10,{name:'Updated',description:'Edited',password:false,parent:0,after:3,iconId:0});gw.poke(8,'hello');gw.kickClient(8,true,'fixture');
+ const concurrent=[];for(let i=0;i<3;i++)concurrent.push(await wait(()=>ops.shift(),'concurrent result'));
+ assert.equal(concurrent.filter(v=>v.ok).length,2);assert.equal(concurrent.find(v=>v.label==='踢出成员')?.ok,false);
+ await state(s=>find(s.tree,10)?.name==='Updated'&&find(s.tree,10)?.parent===0,'edit');
+ gw.editChannel(10,{after:0});await op('修改频道',true);await state(s=>s.tree?.[0]?.id===10,'reorder');
+ gw.banClient(8,-17,' fixture ');assert.equal((await op('封禁成员',false)).error,'没有权限执行这个操作');
+ gw.rename('Renamed');await state(s=>s.nickname==='Renamed','rename');gw.setAway(true,'Away');await state(s=>s.away===true,'away');
+ gw.requestPerson(8);let person=await wait(()=>people.shift(),'person');assert.equal(person.userTag,'Fixture tag');assert.ok(!JSON.stringify(person).includes('synthetic-secret'));
+ assert.equal((await wait(()=>pokes.shift(),'poke')).msg,'hello');await state(s=>s.clientCount===1,'leave event');
+ gw.requestServerEvents();const events=(await wait(()=>histories.shift(),'events')).filter(e=>e.ev==='move'||e.ev==='leave');assert.equal(events.length,2);assert.equal(events[0].from,'Lobby');assert.equal(events[0].to,'Child');assert.equal(events[1].ev,'leave');
+ const beforeDelete=states.length;gw.deleteChannel(10);await op('删除频道',true);await wait(()=>states.slice(beforeDelete).find(s=>!find(s.tree,10)),'delete');
+ await new Promise(r=>setTimeout(r,100));assert.equal(ops.length,0);
+ gw.leave();await new Promise(r=>setTimeout(r,200));console.log('ACTUAL_FRONTEND_GATEWAY_ACTIONS=PASS');
+}finally{gw.close();}

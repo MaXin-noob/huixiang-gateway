@@ -1,0 +1,11 @@
+target
+.git
+.env
+.env.*
+data
+chat-history
+banner-cache
+*.sqlite*
+*.db
+*.wav
+*.log

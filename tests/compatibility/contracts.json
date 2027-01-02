@@ -1,0 +1,617 @@
+{
+  "schema_version": 1,
+  "kotlin_baseline": "09e2024e83900512cef22ca5e81367865803335c",
+  "fixture_scope": "Reference fixtures from verified Kotlin unit/integration assertions only; this is not a live Rust parity result. Disabled provider, no file token, ACCESS_TOKEN=test-token; all sources at pinned SHA.",
+  "http": [
+    {
+      "method": "GET",
+      "path": "/healthz",
+      "source": "gateway/src/main/kotlin/web/Gateway.kt",
+      "line": 106,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/healthz",
+      "expected_status": 200,
+      "headers": {},
+      "rust_status": "verified_stage2_loopback",
+      "expected_body": "ok"
+    },
+    {
+      "method": "POST",
+      "path": "/account/avatar",
+      "source": "gateway/src/main/kotlin/web/routes/AccountRoutes.kt",
+      "line": 22,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/account/avatar",
+      "expected_status": 401,
+      "headers": {},
+      "rust_status": "verified_stage9_kotlin_http_and_isolated_provider_fixtures"
+    },
+    {
+      "method": "DELETE",
+      "path": "/account/avatar",
+      "source": "gateway/src/main/kotlin/web/routes/AccountRoutes.kt",
+      "line": 51,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/account/avatar",
+      "expected_status": 401,
+      "headers": {},
+      "rust_status": "verified_stage9_kotlin_http_and_isolated_provider_fixtures"
+    },
+    {
+      "method": "POST",
+      "path": "/account/resume",
+      "source": "gateway/src/main/kotlin/web/routes/AccountRoutes.kt",
+      "line": 70,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/account/resume",
+      "expected_status": 404,
+      "headers": {},
+      "rust_status": "verified_stage9_kotlin_http_and_isolated_provider_fixtures"
+    },
+    {
+      "method": "DELETE",
+      "path": "/account/resume",
+      "source": "gateway/src/main/kotlin/web/routes/AccountRoutes.kt",
+      "line": 92,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/account/resume",
+      "expected_status": 204,
+      "headers": {},
+      "rust_status": "verified_stage9_kotlin_http_and_isolated_provider_fixtures",
+      "header_contains": {
+        "set-cookie": [
+          "HttpOnly",
+          "SameSite=Lax",
+          "Max-Age=0"
+        ]
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/auth",
+      "source": "gateway/src/main/kotlin/web/routes/AuthRoutes.kt",
+      "line": 19,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/auth",
+      "expected_status": 200,
+      "headers": {},
+      "rust_status": "verified_stage2_loopback",
+      "expected_body_subset": {
+        "required": true
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/files/download",
+      "source": "gateway/src/main/kotlin/web/routes/FileRoutes.kt",
+      "line": 30,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/files/download",
+      "expected_status": 401,
+      "headers": {},
+      "rust_status": "verified_stage8_loopback"
+    },
+    {
+      "method": "POST",
+      "path": "/files/upload",
+      "source": "gateway/src/main/kotlin/web/routes/FileRoutes.kt",
+      "line": 55,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/files/upload",
+      "expected_status": 401,
+      "headers": {},
+      "rust_status": "verified_stage8_loopback"
+    },
+    {
+      "method": "DELETE",
+      "path": "/files",
+      "source": "gateway/src/main/kotlin/web/routes/FileRoutes.kt",
+      "line": 93,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/files",
+      "expected_status": 401,
+      "headers": {},
+      "rust_status": "verified_stage8_loopback"
+    },
+    {
+      "method": "POST",
+      "path": "/files/mkdir",
+      "source": "gateway/src/main/kotlin/web/routes/FileRoutes.kt",
+      "line": 115,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/files/mkdir",
+      "expected_status": 401,
+      "headers": {},
+      "rust_status": "verified_stage8_loopback"
+    },
+    {
+      "method": "POST",
+      "path": "/files/rename",
+      "source": "gateway/src/main/kotlin/web/routes/FileRoutes.kt",
+      "line": 137,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/files/rename",
+      "expected_status": 401,
+      "headers": {},
+      "rust_status": "verified_stage8_loopback"
+    },
+    {
+      "method": "GET",
+      "path": "/auth/github/start",
+      "source": "gateway/src/main/kotlin/web/routes/GitHubRoutes.kt",
+      "line": 26,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/auth/github/start",
+      "expected_status": 503,
+      "headers": {},
+      "rust_status": "verified_stage9_kotlin_http_and_isolated_provider_fixtures"
+    },
+    {
+      "method": "GET",
+      "path": "/auth/github/callback",
+      "source": "gateway/src/main/kotlin/web/routes/GitHubRoutes.kt",
+      "line": 46,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/auth/github/callback",
+      "expected_status": 302,
+      "headers": {},
+      "rust_status": "verified_stage9_kotlin_http_and_isolated_provider_fixtures"
+    },
+    {
+      "method": "GET",
+      "path": "/auth/github/bind/start",
+      "source": "gateway/src/main/kotlin/web/routes/GitHubRoutes.kt",
+      "line": 50,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/auth/github/bind/start",
+      "expected_status": 302,
+      "headers": {},
+      "rust_status": "verified_stage9_kotlin_http_and_isolated_provider_fixtures"
+    },
+    {
+      "method": "GET",
+      "path": "/auth/github/bind/callback",
+      "source": "gateway/src/main/kotlin/web/routes/GitHubRoutes.kt",
+      "line": 79,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/auth/github/bind/callback",
+      "expected_status": 302,
+      "headers": {},
+      "rust_status": "verified_stage9_kotlin_http_and_isolated_provider_fixtures"
+    },
+    {
+      "method": "GET",
+      "path": "/auth/github/status",
+      "source": "gateway/src/main/kotlin/web/routes/GitHubRoutes.kt",
+      "line": 83,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/auth/github/status",
+      "expected_status": 200,
+      "headers": {},
+      "rust_status": "verified_stage9_kotlin_http_and_isolated_provider_fixtures",
+      "expected_body_subset": {
+        "bound": false
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/auth/github/unbind",
+      "source": "gateway/src/main/kotlin/web/routes/GitHubRoutes.kt",
+      "line": 101,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/auth/github/unbind",
+      "expected_status": 503,
+      "headers": {},
+      "rust_status": "verified_stage9_kotlin_http_and_isolated_provider_fixtures"
+    },
+    {
+      "method": "GET",
+      "path": "/auth/mapay/start",
+      "source": "gateway/src/main/kotlin/web/routes/MapayRoutes.kt",
+      "line": 28,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/auth/mapay/start",
+      "expected_status": 302,
+      "headers": {},
+      "rust_status": "verified_stage9_kotlin_http_and_isolated_provider_fixtures"
+    },
+    {
+      "method": "GET",
+      "path": "/auth/mapay/bind/start",
+      "source": "gateway/src/main/kotlin/web/routes/MapayRoutes.kt",
+      "line": 63,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/auth/mapay/bind/start",
+      "expected_status": 302,
+      "headers": {},
+      "rust_status": "verified_stage9_kotlin_http_and_isolated_provider_fixtures"
+    },
+    {
+      "method": "GET",
+      "path": "/auth/mapay/callback/{mapayState}",
+      "source": "gateway/src/main/kotlin/web/routes/MapayRoutes.kt",
+      "line": 109,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/auth/mapay/callback/invalid",
+      "expected_status": 302,
+      "headers": {},
+      "rust_status": "verified_stage9_kotlin_http_and_isolated_provider_fixtures"
+    },
+    {
+      "method": "GET",
+      "path": "/auth/mapay/status",
+      "source": "gateway/src/main/kotlin/web/routes/MapayRoutes.kt",
+      "line": 113,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/auth/mapay/status",
+      "expected_status": 200,
+      "headers": {},
+      "rust_status": "verified_stage9_kotlin_http_and_isolated_provider_fixtures",
+      "expected_body_keys": [
+        "bindings"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/auth/mapay/unbind",
+      "source": "gateway/src/main/kotlin/web/routes/MapayRoutes.kt",
+      "line": 143,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/auth/mapay/unbind?type=qq",
+      "expected_status": 503,
+      "headers": {},
+      "rust_status": "verified_stage9_kotlin_http_and_isolated_provider_fixtures"
+    },
+    {
+      "method": "GET",
+      "path": "/server-banner/{key}",
+      "source": "gateway/src/main/kotlin/web/routes/MediaRoutes.kt",
+      "line": 24,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/server-banner/bad",
+      "expected_status": 404,
+      "headers": {},
+      "rust_status": "verified_stage7_loopback"
+    },
+    {
+      "method": "GET",
+      "path": "/avatar/{token}/{id}",
+      "source": "gateway/src/main/kotlin/web/routes/MediaRoutes.kt",
+      "line": 50,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/avatar/none/1",
+      "expected_status": 404,
+      "headers": {},
+      "rust_status": "verified_stage8_loopback"
+    },
+    {
+      "method": "GET",
+      "path": "/icon/{token}/{id}",
+      "source": "gateway/src/main/kotlin/web/routes/MediaRoutes.kt",
+      "line": 71,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/icon/none/1",
+      "expected_status": 404,
+      "headers": {},
+      "rust_status": "verified_stage8_loopback"
+    },
+    {
+      "method": "GET",
+      "path": "/cloud-avatar/{userId}",
+      "source": "gateway/src/main/kotlin/web/routes/MediaRoutes.kt",
+      "line": 91,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/cloud-avatar/invalid",
+      "expected_status": 404,
+      "headers": {},
+      "rust_status": "verified_stage9_kotlin_http_and_isolated_provider_fixtures"
+    },
+    {
+      "method": "POST",
+      "path": "/rtc/token",
+      "source": "gateway/src/main/kotlin/web/routes/RtcRoutes.kt",
+      "line": 23,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/rtc/token",
+      "expected_status": 401,
+      "headers": {},
+      "rust_status": "verified_stage10_kotlin_http_and_scoped_synthetic_rtc"
+    },
+    {
+      "method": "POST",
+      "path": "/rtc/state",
+      "source": "gateway/src/main/kotlin/web/routes/RtcRoutes.kt",
+      "line": 62,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/rtc/state",
+      "expected_status": 401,
+      "headers": {},
+      "rust_status": "verified_stage10_kotlin_http_and_scoped_synthetic_rtc"
+    },
+    {
+      "method": "POST",
+      "path": "/server/banner",
+      "source": "gateway/src/main/kotlin/web/routes/ServerRoutes.kt",
+      "line": 28,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/server/banner",
+      "expected_status": 401,
+      "headers": {},
+      "rust_status": "verified_stage8_loopback"
+    },
+    {
+      "method": "POST",
+      "path": "/server/password",
+      "source": "gateway/src/main/kotlin/web/routes/ServerRoutes.kt",
+      "line": 92,
+      "baseline_test": "web.GatewayCompatibilityTest.routesAndStaticContract()",
+      "sample_request": "/server/password",
+      "expected_status": 401,
+      "headers": {},
+      "rust_status": "verified_stage6_loopback"
+    }
+  ],
+  "static": [
+    {
+      "path": "/",
+      "status": 200,
+      "body": "fixture index"
+    },
+    {
+      "path": "/client/route",
+      "status": 200,
+      "body": "fixture index"
+    },
+    {
+      "path": "/assets/hash.js",
+      "status": 200,
+      "header_contains": {
+        "cache-control": [
+          "immutable"
+        ]
+      }
+    },
+    {
+      "path": "/missing.js",
+      "status": 404
+    }
+  ],
+  "origin_rejection": {
+    "method": "POST",
+    "path": "/rtc/token",
+    "origin": "https://untrusted.invalid",
+    "status": 403
+  },
+  "websocket": {
+    "path": "/ws",
+    "incoming": [
+      "auth",
+      "connect",
+      "leave",
+      "ping",
+      "join",
+      "say",
+      "history",
+      "rename",
+      "mute",
+      "away",
+      "person",
+      "events",
+      "poke",
+      "channel",
+      "stream",
+      "file",
+      "account",
+      "cloud"
+    ],
+    "actions": {
+      "channel": [
+        "create",
+        "edit",
+        "delete",
+        "kick",
+        "ban"
+      ],
+      "stream": [
+        "share",
+        "stop",
+        "watch",
+        "unwatch",
+        "offer",
+        "answer",
+        "candidate"
+      ],
+      "file": [
+        "list"
+      ],
+      "account": [
+        "login",
+        "logout",
+        "refresh"
+      ],
+      "cloud": [
+        "connect",
+        "disconnect",
+        "open",
+        "send",
+        "history",
+        "read",
+        "refresh"
+      ]
+    },
+    "outgoing": [
+      "ready",
+      "pong",
+      "serverPing",
+      "identity",
+      "state",
+      "chat",
+      "history",
+      "files",
+      "account",
+      "remember",
+      "bookmarks",
+      "contacts",
+      "cloud",
+      "cloudChat",
+      "cloudMessage",
+      "cloudSend",
+      "stream",
+      "weblive",
+      "chanOp",
+      "person",
+      "serverEvents",
+      "serverEvent",
+      "poke"
+    ],
+    "limits": {
+      "total": 96,
+      "per_ip": 4,
+      "max_frame_bytes": 65536,
+      "auth_ms": 5000,
+      "ping_ms": 20000,
+      "timeout_ms": 60000,
+      "unauthorized_close": 1008,
+      "overload_close": 1013
+    },
+    "queue": {
+      "total": 256,
+      "ordinary": 64,
+      "per_speaker": 6,
+      "max_wait_ms": 120
+    },
+    "samples": {
+      "auth": {
+        "send": {
+          "t": "auth",
+          "token": "test-token"
+        },
+        "receive": {
+          "t": "ready"
+        }
+      },
+      "bad_auth": {
+        "send": {
+          "t": "auth",
+          "token": "wrong"
+        },
+        "close": 1008
+      },
+      "ping": {
+        "send": {
+          "t": "ping",
+          "v": "probe"
+        },
+        "receive": {
+          "t": "pong",
+          "v": "probe",
+          "recovery": true
+        }
+      },
+      "invalid_json": "bad json",
+      "unknown": {
+        "t": "unknown"
+      },
+      "state_idle_keys": [
+        "t",
+        "phase",
+        "recovery",
+        "voiceUid",
+        "disconnect",
+        "joinError",
+        "error",
+        "address",
+        "nickname",
+        "serverName",
+        "welcome",
+        "ownId",
+        "ownChannel",
+        "inputMuted",
+        "outputMuted",
+        "away",
+        "awayMessage",
+        "clientCount",
+        "fileToken",
+        "avatarToken",
+        "webLive",
+        "server",
+        "tree"
+      ]
+    },
+    "binary": {
+      "up": [
+        {
+          "bytes": [
+            1,
+            4,
+            7,
+            8
+          ],
+          "codec": 4,
+          "payload": [
+            7,
+            8
+          ]
+        },
+        {
+          "bytes": [
+            1,
+            5
+          ],
+          "codec": 5,
+          "payload": []
+        }
+      ],
+      "invalid_up": [
+        [],
+        [
+          1
+        ],
+        [
+          1,
+          3
+        ],
+        [
+          2,
+          4,
+          0,
+          1
+        ]
+      ],
+      "down": [
+        {
+          "codec": 4,
+          "client_id": 4660,
+          "payload": [
+            7,
+            8
+          ],
+          "bytes": [
+            2,
+            4,
+            18,
+            52,
+            7,
+            8
+          ]
+        },
+        {
+          "codec": 5,
+          "client_id": 4660,
+          "payload": [],
+          "bytes": [
+            2,
+            5,
+            18,
+            52
+          ]
+        }
+      ]
+    },
+    "stage2_status": "upgrade, origin, token, auth timeout, ping/pong, close codes, frame and connection limits verified; TS/idle snapshots and other business messages pending",
+    "stage9_status": "account, remember, bookmarks, contacts, cloud, cloudChat, cloudMessage and cloudSend: real gateway WS to isolated account/Matrix servers; UDP account identity uses current account, no private synced identity frame. No live account validation.",
+    "stage10_status": "stream and weblive: native signaling round trip, scoped publisher broadcasts, moves/disconnect/ownership verified with local TS, actual HTTP tokens and original frontend hooks; no provider or browser media trial.",
+    "stage11_evidence": "stage11-ws-evidence.json: per-input/output fixture; signed-in cloudMessage and remember use original Kotlin source shape + Rust running local provider, not a full paired provider session."
+  },
+  "stage11_http_evidence": "run-local.py: original 30-route NO BINDING STORAGE scenario, plus denied Origin for non-file mutating routes, static assets; account-parity separately exercises enabled binding DB."
+}
