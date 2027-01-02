@@ -53,6 +53,8 @@ class WebSession(
     interface Sink {
         fun text(json: String)
         fun binary(bytes: ByteArray)
+        /** Flush voice queued for the previous TS connection. */
+        fun resetVoice() {}
     }
 
     enum class Phase { IDLE, CONNECTING, CONNECTED }
@@ -114,10 +116,13 @@ class WebSession(
         /** 一次下载最多这么大。服务器自己也有配额，这里是个防滥用的天花板，也防止一个请求把浏览器撑爆。 */
         const val MAX_FILE_BYTES = 1L shl 30 // 1 GiB
 
-        fun byFile(id: String): WebSession? = fileSessions[id]
+        fun byFile(id: String): WebSession? = fileSessions[id]?.takeUnless { it.closed }
 
-        fun byAvatar(id: String): WebSession? = avatars[id]
+        fun byAvatar(id: String): WebSession? = avatars[id]?.takeUnless { it.closed }
     }
+
+    internal val lifecycle = SessionLifecycle(log)
+    private val closed get() = lifecycle.closed
 
     internal val model = ServerModel()
     /** Channels whose description we've already asked for (the plain channellist doesn't carry it). */
@@ -159,7 +164,7 @@ class WebSession(
 
     /** The tab's myTeamSpeak account: independent of [client], so it survives leaving a server. */
     internal val account = AccountSession(
-        push = { sink.text(it) },
+        push = { if (!closed) sink.text(it) },
         fileToken = fileId,
         log = { log("account: $it") },
         onSignedIn = { rememberNow() },
@@ -168,7 +173,7 @@ class WebSession(
 
     /** The tab's cloud chat over Matrix; shares [account]'s myTeamSpeak session, so it needs a signed-in account. */
     private val cloudChat = CloudChatSession(
-        push = { sink.text(it) },
+        push = { if (!closed) sink.text(it) },
         log = { log("cloud: $it") },
         myTsSession = { account.chatSession() },
         username = { account.chatUsername() },
@@ -189,9 +194,8 @@ class WebSession(
      * wait behind an upload either — hence a pool of its own rather than one thread shared with the bytes. Two is
      * the whole point: a folder opens in the panel while another is still closing.
      */
-    internal val listPool = Executors.newFixedThreadPool(2) { r ->
-        Thread(r, "web-file-list").apply { isDaemon = true }
-    }
+    internal val listPool = SessionLifecycle.pool(2, 16, "web-file-list")
+    internal val bannerPool = SessionLifecycle.pool(1, 2, "web-banner")
 
     /**
      * Channel passwords, by channel id, hashed the way joining hashes them (the tab only ever sends the plain
@@ -245,7 +249,6 @@ class WebSession(
      * The last [TsClient] this session made. Kept apart from [client] because a connection that ends by itself
      * (a kick, the network going away) clears that field, and its thread still has to be let go.
      */
-    @Volatile private var owned: TsClient? = null
     @Volatile internal var phase = Phase.IDLE
     @Volatile internal var error: String? = null
     @Volatile internal var address = ""
@@ -256,13 +259,14 @@ class WebSession(
     @Volatile internal var nickname = ""
     @Volatile internal var inputMuted = false
     @Volatile internal var outputMuted = false
-    @Volatile private var closed = false
 
     init {
         fileSessions[fileId] = this
         avatars[avatarId] = this
         allSessions.add(this)
-        pushTimer.scheduleWithFixedDelay({ if (dirty.getAndSet(false)) push() }, PUSH_MS, PUSH_MS, TimeUnit.MILLISECONDS)
+        pushTimer.scheduleWithFixedDelay({
+            lifecycle.release("state-push") { if (!closed && dirty.getAndSet(false)) push() }
+        }, PUSH_MS, PUSH_MS, TimeUnit.MILLISECONDS)
     }
 
     // ====== What the tab asks for ======
@@ -321,7 +325,7 @@ class WebSession(
         lateinit var c: TsClient
         c = TsClient(object : TsClient.Listener {
             private fun current(block: WebSession.() -> Unit) = synchronized(this@WebSession) {
-                if (client === c) this@WebSession.block()
+                if (!closed && client === c) this@WebSession.block()
             }
             override fun onConnected(clientId: Int) = current { this.onConnected(clientId) }
             override fun onCommand(cmd: Command) = current { this.onCommand(cmd) }
@@ -329,8 +333,6 @@ class WebSession(
             override fun onPing(millis: Int) = current { this.onPing(millis) }
             override fun onDisconnected(reason: String?) = current { this.onDisconnected(reason) }
         }) { log("$address: $it") }
-        owned?.close()
-        owned = c
         client = c
         voiceIdentityForClient = myTsIdentity
         // 新连接新横幅：上一次的缓存作废，等 initserver 带来新地址再取
@@ -391,7 +393,9 @@ class WebSession(
      * 密码登录成功后把会话存进 [RememberedAccounts]，并把新 id 告诉浏览器（前端拿它换 HttpOnly cookie）。
      * 已有快照（比如这个标签页本来就是从 cookie 恢复来的）只更新内容，不重复下发 id。
      */
+    @Synchronized
     private fun rememberNow() {
+        if (closed) return
         val saved = account.remember() ?: return
         val existing = rememberedId
         if (existing != null && RememberedAccounts.contains(existing)) {
@@ -408,31 +412,79 @@ class WebSession(
 
     fun accountRemoveAvatar(): String? = account.removeAvatar()
 
+    /** Capture a single connection and validate completion under the same session lock. */
+    @Synchronized
+    internal fun connectionLease(): SessionLifecycle.Lease = lifecycle.lease(client, ft)
+
+    @Synchronized
+    internal fun isCurrent(lease: SessionLifecycle.Lease): Boolean =
+        lifecycle.matches(lease, client, ft)
+
+    @Synchronized
+    internal fun commitCurrent(lease: SessionLifecycle.Lease, block: () -> Unit): Boolean {
+        if (!lifecycle.matches(lease, client, ft)) {
+            lifecycle.staleResults.incrementAndGet()
+            return false
+        }
+        block()
+        return true
+    }
+
+    @Synchronized
+    internal fun commitClient(c: TsClient, block: () -> Unit): Boolean {
+        if (closed || client !== c) {
+            lifecycle.staleResults.incrementAndGet()
+            return false
+        }
+        block()
+        return true
+    }
+
     @Synchronized
     fun leave() {
-        disconnect = null
-        attempt = null
-        joinError = null
-        voiceUid = null
-        pendingChannelPassword = ""
-        channelPasswords.clear()
-        // 收尾过程中任何一步抛异常（历史上是 FileTransfer.onDisconnected 在连接已断开时抛
-        // "The connection closed"，栈经 leave()→close()→Gateway finally 冒出来），都不能让
-        // 剩下的清理（phase 复位、字段清空）被跳过——否则会留下一个「端口还开着、会话却卡住」的假死会话。
-        failPendingServerOps("连接已断开")
-        runCatching { webLiveStop() }
+        releaseConnection(abnormal = false, reason = null)
+    }
+
+    /** All detach paths share one sequence. Caller holds the session monitor; no network waits here. */
+    private fun releaseConnection(abnormal: Boolean, reason: String?) {
+        // Keep the exact refusal/recovery record before detaching the TS client.
         val c = client
-        client = null
-        voiceIdentityForClient = null
-        runCatching { streams.reset() }
-        if (c != null) runCatching { c.close() }
         val transfer = ft
+        if (abnormal && c != null) {
+            disconnect = disconnectInfo(c.end, c.refusal, attempt != null)
+        } else {
+            disconnect = null
+            attempt = null
+            joinError = null
+            voiceUid = null
+        }
+        lifecycle.invalidate()
+        lifecycle.release("live") { webLiveStop() }
+        lifecycle.release("streams") { streams.reset() }
+        lifecycle.release("voice-queue") { sink.resetVoice() }
+        client = null
         ft = null
-        if (transfer != null) runCatching { transfer.onDisconnected() }
+        voiceIdentityForClient = null
+        lifecycle.release("server-operations") { failPendingServerOps("连接已断开") }
+        pendingOps.clear()
+        pendingCreateIcons.clear()
+        channelPasswords.clear()
+        pendingChannelPassword = ""
+        descRequested.clear()
+        recentEvents.clear()
+        ownEnterLogged = false
+        listPool.queue.clear()
+        bannerPool.queue.clear()
+        synchronized(avatarCache) { avatarCache.clear(); avatarCacheBytes = 0L }
+        banner = null
+        currentBannerKey = null
+        lastBannerUrl = null
         serverKey = ""
+        model.clear()
         phase = Phase.IDLE
-        error = null
-        dirty.set(true)
+        error = if (abnormal) reason else null
+        dirty.set(!closed)
+        lifecycle.releaseConnection(c, transfer)
     }
 
     fun joinChannel(channelId: Int, password: String = "", recovery: Long? = null) = joinChannelImpl(channelId, password, recovery)
@@ -629,24 +681,25 @@ class WebSession(
     fun fileError(e: Throwable): String = fileErrorImpl(e)
 
     fun close() {
-        closed = true
-        // 每一步都兜住异常：任何一条清理抛错都不该连累后面的注销与关停（否则会话会残留在
-        // allSessions / 文件会话表里，久了就成了泄漏和假死源）。
-        runCatching { fileSessions.remove(fileId) }
-        runCatching { avatars.remove(avatarId) }
-        runCatching { allSessions.remove(this) }
-        runCatching { account.close() }
-        runCatching { cloudChat.close() }
-        runCatching { leave() }
-        runCatching { owned?.close() }
-        owned = null
-        runCatching { pushTimer.shutdownNow() }
-        runCatching { listPool.shutdownNow() }
+        synchronized(this) {
+            if (!lifecycle.beginClose()) return
+            lifecycle.release("file-token") { fileSessions.remove(fileId, this) }
+            lifecycle.release("avatar-token") { avatars.remove(avatarId, this) }
+            lifecycle.release("registry") { allSessions.remove(this) }
+            releaseConnection(abnormal = false, reason = null)
+        }
+        lifecycle.release("account") { account.close() }
+        lifecycle.release("cloud-chat") { cloudChat.close() }
+        lifecycle.release("push-timer") { pushTimer.shutdownNow() }
+        lifecycle.release("file-list") { listPool.shutdownNow() }
+        lifecycle.release("banner-pool") { bannerPool.shutdownNow() }
     }
 
     /** Refused before anything was opened (a disallowed address, say): the tab shows it like any other failure. */
     @Synchronized
     fun reject(text: String, recovery: Long? = null) {
+        if (closed) return
+        releaseConnection(abnormal = false, reason = null)
         attempt = recovery
         disconnect = null
         error = text
@@ -661,6 +714,7 @@ class WebSession(
     override fun onCommand(cmd: Command) = onCommandImpl(cmd)
 
     override fun onVoice(voice: TsClient.Voice) {
+        if (closed) return
         // An empty frame is "stopped talking": the tab needs to know, so it cancels the tail of the last one.
         val head = byteArrayOf(DOWN_VOICE.toByte(), voice.codec.toByte(), (voice.clientId ushr 8).toByte(), voice.clientId.toByte())
         sink.binary(head + voice.data)
@@ -676,21 +730,10 @@ class WebSession(
         sink.text(Json.write(mapOf("t" to "pong", "v" to token, "recovery" to true)))
     }
 
+    @Synchronized
     override fun onDisconnected(reason: String?) {
-        val ended = client ?: return
-        disconnect = disconnectInfo(ended.end, ended.refusal, attempt != null)
-        phase = Phase.IDLE
-        client = null
-        runCatching { streams.reset() }
-        runCatching { webLiveStop() }
-        failPendingServerOps("连接已断开")
-        runCatching { ft?.onDisconnected() }
-        ft = null
-        error = reason
-        dirty.set(true)
-        // Ended by the server or the network: this instance is done with, so its thread can go now rather than
-        // waiting for the tab to close.
-        owned?.close()
+        if (closed || client == null) return
+        releaseConnection(abnormal = true, reason = reason)
     }
 
     private fun fail(text: String) {
@@ -702,18 +745,14 @@ class WebSession(
     // ====== Snapshots ======
 
     private fun push() {
-        val c = client
+        val lease = connectionLease()
+        val c = lease.client
         if (c == null) {
-            synchronized(this) { if (client == null) sink.text(snapshotText()) }
+            commitCurrent(lease) { sink.text(snapshotText()) }
             return
         }
-        // On the connection's own thread: that is where the model is written.
-        try {
-            c.post { synchronized(this) { if (client === c) sink.text(snapshotText()) } }
-        } catch (e: java.util.concurrent.RejectedExecutionException) {
-            // The connection was let go between reading the field and queueing: nothing to show anymore.
-            synchronized(this) { if (client == null) sink.text(snapshotText()) }
-        }
+        // TS thread owns model; the lease prevents a delayed push from a replaced connection.
+        c.post { commitCurrent(lease) { sink.text(snapshotText()) } }
     }
 
     /**

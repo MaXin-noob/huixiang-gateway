@@ -29,39 +29,42 @@ internal fun Route.webSocketRoute(access: Access, history: ChannelHistory, authS
             close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "origin not allowed"))
             return@webSocket
         }
-        if (!ConnectionLimiter.acquire(ip)) {
+        val lease = ConnectionLimiter.acquire(ip)
+        if (lease == null) {
             close(CloseReason(CloseReason.Codes.TRY_AGAIN_LATER, "too many connections"))
             return@webSocket
         }
         val out = Channel<Frame>(capacity = 256)
-        val sender = launch { for (f in out) send(f) }
-        // 浏览器若带着「记住我」cookie，就在这里把它换成账号快照；过期或未知的 id 当没带处理。
-        val cookieId = call.request.cookies[ACCOUNT_COOKIE]
-        val remembered = cookieId
-            ?.takeIf { RememberedAccounts.enabled }
-            ?.let { id -> RememberedAccounts.get(id)?.let { id to it } }
-        if (cookieId != null) {
-            log.info("[$ip] account cookie ${if (remembered != null) "accepted" else "unknown/expired"}")
-        }
-        val session = WebSession(
-            sink = object : WebSession.Sink {
-                override fun text(json: String) {
-                    out.trySend(Frame.Text(json))
-                }
-
-                override fun binary(bytes: ByteArray) {
-                    // A full queue means this tab is not keeping up: dropping a voice frame is better than
-                    // letting the delay grow.
-                    out.trySend(Frame.Binary(true, bytes))
-                }
-            },
-            // info 而不是 debug：连接、出错、每次串流的开合都在这里，出问题时这是唯一的现场
-            log = { log.info("[$ip] $it") },
-            history = history,
-            remembered = remembered,
-            isAccountBound = { username -> authStore.hasThirdPartyBinding(username) },
-        )
+        var sender: kotlinx.coroutines.Job? = null
+        var ownedSession: WebSession? = null
         try {
+            sender = launch { for (f in out) send(f) }
+            // 浏览器若带着「记住我」cookie，就在这里把它换成账号快照；过期或未知的 id 当没带处理。
+            val cookieId = call.request.cookies[ACCOUNT_COOKIE]
+            val remembered = cookieId
+                ?.takeIf { RememberedAccounts.enabled }
+                ?.let { id -> RememberedAccounts.get(id)?.let { id to it } }
+            if (cookieId != null) {
+                log.info("[$ip] account cookie ${if (remembered != null) "accepted" else "unknown/expired"}")
+            }
+            val session = WebSession(
+                sink = object : WebSession.Sink {
+                    override fun text(json: String) {
+                        out.trySend(Frame.Text(json))
+                    }
+
+                    override fun binary(bytes: ByteArray) {
+                        // A full queue means this tab is not keeping up: dropping a voice frame is better than
+                        // letting the delay grow.
+                        out.trySend(Frame.Binary(true, bytes))
+                    }
+                },
+                // info 而不是 debug：连接、出错、每次串流的开合都在这里，出问题时这是唯一的现场
+                log = { log.info("[$ip] $it") },
+                history = history,
+                remembered = remembered,
+                isAccountBound = { username -> authStore.hasThirdPartyBinding(username) },
+            ).also { ownedSession = it }
             // The password travels in a message, not in the URL, so it stays out of proxy and server logs.
             if (access.token != null) {
                 val first = withTimeoutOrNull(Limits.AUTH_MS) { incoming.receive() }
@@ -84,9 +87,11 @@ internal fun Route.webSocketRoute(access: Access, history: ChannelHistory, authS
         } catch (e: Exception) {
             log.debug("[$ip] socket ended: ${e.message}")
         } finally {
-            session.close()
-            sender.cancel()
-            ConnectionLimiter.release(ip)
+            try { ownedSession?.close() } finally {
+                out.cancel()
+                sender?.cancel()
+                lease.close()
+            }
         }
     }
 }
