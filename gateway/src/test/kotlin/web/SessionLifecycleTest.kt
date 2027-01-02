@@ -63,4 +63,3 @@ class SessionLifecycleTest {
         } finally { leases.forEach{it.close()};pool.shutdownNow() }
     }
 }
-

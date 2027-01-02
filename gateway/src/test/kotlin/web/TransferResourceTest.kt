@@ -57,4 +57,3 @@ class TransferResourceTest {
         } finally {transfer.onDisconnected();body.close();server.close();pool.shutdownNow()}
     }
 }
-

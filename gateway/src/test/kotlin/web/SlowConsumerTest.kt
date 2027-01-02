@@ -63,4 +63,3 @@ class SlowConsumerTest {
         q.close();assertNull(q.take())
     }
 }
-

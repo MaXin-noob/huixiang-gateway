@@ -154,7 +154,7 @@ docker build -t huixiang-gateway .
 └─ README.md
 ```
 
-## 模块职责（一期架构重构）
+## 模块职责（两期架构重构与稳定性）
 
 单一 Ktor/Netty 进程和原有 TeamSpeak UDP 栈不变。启动入口仍是 `web.GatewayKt`，容器健康入口仍为 `web.HealthCheckKt`。
 
@@ -172,7 +172,15 @@ docker build -t huixiang-gateway .
 | `web/session/SessionEvents.kt` | 按原顺序处理 TS 回调：文件应答、更新前事件、模型、媒体和信令 |
 | `tsproto/` | 底层协议、账号/文件/加密实现，现有文件传输修复保留 |
 
-一期采用包内 `internal` 扩展操作来拆分真实业务方法体，WebSession 保留单一状态所有权和 HTTP/WS 调用入口；不会引入 DI、事件总线或复制状态。回调原有的会话锁、TS 线程约束和状态快照顺序不变。媒体缓存保持原容量和磁盘路径。队列仍为原 256 帧，稳定性和慢连接新策略在独立二期实施。
+一期采用包内 `internal` 扩展操作来拆分真实业务方法体，WebSession 保留单一状态所有权和 HTTP/WS 调用入口；不会引入 DI、事件总线或复制状态。回调原有的会话锁、TS 线程约束和状态快照顺序不变。媒体缓存保持原容量和磁盘路径。第二期在此基础上统一连接生命周期与资源管理，保留原对外协议、Ktor 版本和部署方式。
+
+### 二期稳定性与实时通信
+
+- `web/session/SessionLifecycle.kt`：每次连接有独立代次，断开先失效旧连接、解绑直播、清空待操作与媒体队列，再释放传输、缓存、TS 连接等；标签页账号状态与连接状态分离，最终关闭重复执行安全。文件列表与封面异步任务采用有界队列，旧代次结果不得修改新连接。
+- `web/session/PendingOperations.kt`：频道操作使用唯一内部应答标识与 15 秒单调时钟超时，区分后续图标步骤，重复或迟到应答不会重复完成；断开回收，超时不自动重发。服务器设置保留 15 秒等待上限。
+- `web/websocket/OutboundQueue.kt`：每个连接独立有界队列，最多 256 项；普通语音至多 64 帧、每说话者 6 帧，等待 120ms 即淘汰；容量不足先淘汰旧普通语音，控制消息及停止语音帧保持顺序。若仅剩受保护消息仍超容量，主动关闭该慢连接（1013，无法发送关闭帧时取消连接），不拖累其他用户。
+- `tsproto/FileTransfer.kt`：保留既有短读与下载中断修复，补充上传中断、输入流/传输 socket、排队名额和断开清理。
+- `web/GatewayDiagnostics.kt`：汇总活动会话/TS/WS、待操作与传输数、工作线程、JVM 堆/CPU、语音队列峰值与等待、容量/过期淘汰、慢连接断开、超时与资源清理异常；异常摘要限频，不记录音频内容或凭据，无新增公开监控端点。
 
 常规本地验证（无需真实服务）：`.\\gradlew.bat -p gateway test build installDist --console=plain`。真实双端、压力、`gatewayDownloadSoak` 与长测必须获本轮授权，不能默认进入 CI。
 

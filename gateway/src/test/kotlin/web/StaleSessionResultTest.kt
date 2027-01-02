@@ -88,4 +88,3 @@ class StaleSessionResultTest {
         } finally {s.close();LiveKit.remove(room,1);LiveKit.remove(room,2)}
     }
 }
-

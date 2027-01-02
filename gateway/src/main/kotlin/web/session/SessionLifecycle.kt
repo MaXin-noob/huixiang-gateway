@@ -47,4 +47,3 @@ internal class SessionLifecycle {
                 { r -> Thread(r, name).apply { isDaemon = true } }, ThreadPoolExecutor.AbortPolicy())
     }
 }
-

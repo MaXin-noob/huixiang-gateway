@@ -73,4 +73,3 @@ class OutboundQueueTest {
         q.close()
     }
 }
-

@@ -64,4 +64,3 @@ class PendingOperationsTest {
         assertEquals(0,p.count())
     }
 }
-

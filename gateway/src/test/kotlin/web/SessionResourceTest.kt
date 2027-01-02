@@ -70,4 +70,3 @@ class SessionResourceTest {
         assertEquals(before.releaseFailures+1,after.releaseFailures)
     }
 }
-
