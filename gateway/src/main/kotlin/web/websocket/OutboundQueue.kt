@@ -7,18 +7,23 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.TimeUnit
 
 /** One bounded FIFO, with protected control/stop frames and evictable ordinary voice. Producers never suspend. */
 internal class OutboundQueue(
     private val capacity: Int = 256,
     private val clock: () -> Long = System::nanoTime,
+    private val voiceLimit: Int = 64,
+    private val speakerLimit: Int = 6,
+    private val maxAgeNanos: Long = TimeUnit.MILLISECONDS.toNanos(120),
 ) {
     private data class Entry(val frame: Frame, val ordinary: Boolean, val speaker: Int?, val at: Long)
     enum class Offer { ACCEPTED, DROPPED_VOICE, SLOW, CLOSED }
     data class Stats(
         val size: Int, val peak: Int, val ordinary: Int, val capacityDrops: Long,
-        val clearedVoice: Long, val protectedFailures: Long, val slowDisconnects: Long,
+        val expiredDrops: Long, val clearedVoice: Long, val protectedFailures: Long, val slowDisconnects: Long,
         val voiceEnqueued: Long, val voiceDequeued: Long, val maximumWaitNanos: Long,
+        val maximumOrdinarySentWaitNanos: Long,
     )
 
     private val entries = ArrayDeque<Entry>()
@@ -27,12 +32,16 @@ internal class OutboundQueue(
     private var closed = false
     private var peak = 0
     private var capacityDrops = 0L
+    private var expiredDrops = 0L
     private var clearedVoice = 0L
     private var protectedFailures = 0L
     private var slowDisconnects = 0L
     private var voiceEnqueued = 0L
     private var voiceDequeued = 0L
     private var maximumWaitNanos = 0L
+    private var maximumOrdinarySentWaitNanos = 0L
+
+    init { require(capacity > 0 && voiceLimit > 0 && speakerLimit > 0 && maxAgeNanos > 0) }
 
     fun text(json: String): Offer = offer(Entry(Frame.Text(json), false, null, clock()))
 
@@ -46,6 +55,19 @@ internal class OutboundQueue(
     @Synchronized
     private fun offer(entry: Entry): Offer {
         if (closed) return Offer.CLOSED
+        val now = clock()
+        purgeExpiredVoice(now)
+        if (entry.ordinary) {
+            if (now - entry.at >= maxAgeNanos) {
+                expiredDrops++
+                return Offer.DROPPED_VOICE
+            }
+            // Purge this speaker's backlog first, then total ordinary voice. Never evict a stop marker.
+            while (entries.count { it.ordinary && it.speaker == entry.speaker } >= speakerLimit)
+                evictOldestVoice(entry.speaker)
+            while (entries.count { it.ordinary } >= voiceLimit)
+                evictOldestVoice()
+        }
         if (entries.size >= capacity && !evictOldestVoice()) {
             if (entry.ordinary) {
                 capacityDrops++
@@ -67,21 +89,37 @@ internal class OutboundQueue(
         return Offer.ACCEPTED
     }
 
-    private fun evictOldestVoice(): Boolean {
-        val index = entries.indexOfFirst { it.ordinary }
+    private fun evictOldestVoice(speaker: Int? = null): Boolean {
+        val index = entries.indexOfFirst { it.ordinary && (speaker == null || it.speaker == speaker) }
         if (index < 0) return false
-        entries.removeAt(index)
+        val removed = entries.removeAt(index)
+        maximumWaitNanos = maxOf(maximumWaitNanos, (clock() - removed.at).coerceAtLeast(0))
         capacityDrops++
         return true
+    }
+
+    private fun purgeExpiredVoice(now: Long) {
+        entries.removeAll {
+            if (it.ordinary && now - it.at >= maxAgeNanos) {
+                maximumWaitNanos = maxOf(maximumWaitNanos, now - it.at)
+                expiredDrops++
+                true
+            } else false
+        }
     }
 
     @Synchronized
     private fun poll(): Frame? {
         if (closed || entries.isEmpty()) return null
+        val now = clock()
+        purgeExpiredVoice(now)
+        if (entries.isEmpty()) return null
         val first = entries.removeFirst()
         if (first.speaker != null) {
             voiceDequeued++
-            maximumWaitNanos = maxOf(maximumWaitNanos, (clock() - first.at).coerceAtLeast(0))
+            val age = (now - first.at).coerceAtLeast(0)
+            maximumWaitNanos = maxOf(maximumWaitNanos, age)
+            if (first.ordinary) maximumOrdinarySentWaitNanos = maxOf(maximumOrdinarySentWaitNanos, age)
         }
         return first.frame
     }
@@ -112,7 +150,7 @@ internal class OutboundQueue(
 
     @Synchronized
     fun stats() = Stats(entries.size, peak, entries.count { it.ordinary }, capacityDrops,
-        clearedVoice, protectedFailures, slowDisconnects, voiceEnqueued, voiceDequeued, maximumWaitNanos)
+        expiredDrops, clearedVoice, protectedFailures, slowDisconnects, voiceEnqueued, voiceDequeued, maximumWaitNanos, maximumOrdinarySentWaitNanos)
 }
 
 /** Single writer. Slow overflow wakes a separate cancellation watcher even if send is suspended. */
