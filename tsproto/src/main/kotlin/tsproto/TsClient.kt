@@ -20,6 +20,7 @@ import java.util.concurrent.TimeUnit
  * Everything runs on one thread of its own; [Listener] is called on that thread.
  */
 class TsClient(private val listener: Listener, private val log: (String) -> Unit = {}) {
+    internal fun listenerForTest(): Listener = listener
 
     interface Listener {
         fun onConnected(clientId: Int) {}

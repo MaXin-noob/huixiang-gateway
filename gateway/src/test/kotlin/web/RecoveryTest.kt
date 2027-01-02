@@ -38,7 +38,7 @@ class RecoveryTest {
             }
         }
         // Drive the real listener directly, without waiting for a remote server.
-        fun current() = WebSession::class.java.getDeclaredField("client").apply { isAccessible = true }.get(session) as TsClient
+        fun current() = checkNotNull(session.client)
         val id = Identity.generate()
         try {
             DatagramSocket(0, InetAddress.getByName("127.0.0.1")).use { socket ->
@@ -47,7 +47,7 @@ class RecoveryTest {
                         guest = true, recovery = attempt, expectedUid = uid)
                 connect(null)
                 val first = current()
-                val stale = TsClient::class.java.getDeclaredField("listener").apply { isAccessible = true }.get(first) as TsClient.Listener
+                val stale = first.listenerForTest()
                 first.networkGone("test loss")
                 val lost = next { it["disconnect"] != null }
                 assertEquals(true, (lost["disconnect"] as Map<*, *>)["retryable"])
