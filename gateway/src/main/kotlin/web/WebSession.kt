@@ -42,14 +42,14 @@ import java.util.concurrent.atomic.AtomicInteger
 class WebSession(
     internal val sink: Sink,
     /** 频道聊天的历史；网关里的同一份，按服务器地址分档（见 [ChannelHistory]）。 */
-    private val history: ChannelHistory,
+    internal val history: ChannelHistory,
     /**
      * 浏览器「记住我」cookie 指向的账号快照（id + 内容）。新标签页打开时凭它自动恢复登录，
      * 不需要用户再输一次密码；空表示这个标签页没有可恢复的登录。恢复动作由 [resumeRemembered]
      * 在口令校验通过之后触发，免得未认证的连接看到账号信息。
      */
     private val remembered: Pair<String, RememberedAccount>? = null,
-    private val log: (String) -> Unit = {},
+    internal val log: (String) -> Unit = {},
     /** Whether the myTS username has a persistent third-party login binding (see [AccountSession.logout]). */
     private val isAccountBound: (String) -> Boolean = { false },
 ) : TsClient.Listener {
@@ -70,7 +70,7 @@ class WebSession(
         private const val UP_VOICE = 1
         private const val DOWN_VOICE = 2
 
-        private const val NO_PERMISSION = "2568"
+        internal const val NO_PERMISSION = "2568"
         private const val WRONG_CHANNEL_PASSWORD = "781"
         private const val LEVEL_TOO_LOW = "519"
         private const val IDENTITY_ONLINE = "521"
@@ -141,11 +141,11 @@ class WebSession(
         private val avatars = ConcurrentHashMap<String, WebSession>()
 
         /** Same ceiling tsproto applies to pictures in the chat: a banner is one of those files. */
-        private const val MAX_BANNER_BYTES = Pictures.PICTURE_MAX_BYTES
+        internal const val MAX_BANNER_BYTES = Pictures.PICTURE_MAX_BYTES
 
         /** A browser will ask for the same visible people many times; keep their pictures for this tab. */
-        private const val AVATAR_CACHE_ENTRIES = 64
-        private const val AVATAR_CACHE_BYTES = 32L * 1024 * 1024
+        internal const val AVATAR_CACHE_ENTRIES = 64
+        internal const val AVATAR_CACHE_BYTES = 32L * 1024 * 1024
 
         /**
          * The sessions a file transfer may be run for, by the token in their `files` address.
@@ -162,7 +162,7 @@ class WebSession(
          * 所有还开着的标签页。Web-only 直播的「谁在播」需要广播给同频道的其他网页，这里按房间筛一遍就行；
          * 标签页数量本来就有上限（[Limits.TOTAL]），用 CopyOnWriteArraySet 足够。
          */
-        private val allSessions = java.util.concurrent.CopyOnWriteArraySet<WebSession>()
+        internal val allSessions = java.util.concurrent.CopyOnWriteArraySet<WebSession>()
 
         /** 一次下载最多这么大。服务器自己也有配额，这里是个防滥用的天花板，也防止一个请求把浏览器撑爆。 */
         const val MAX_FILE_BYTES = 1L shl 30 // 1 GiB
@@ -197,9 +197,9 @@ class WebSession(
     internal class OpState(val label: String, var remaining: Int, var failed: Boolean = false)
 
     /** 服务器设置命令（serveredit）的应答跟踪；与频道管理、文件传输的 return_code 分开。 */
-    private val serverOpSeq = AtomicInteger(0)
-    private val pendingServerOps = ConcurrentHashMap<String, CompletableFuture<ServerOpResult>>()
-    private data class ServerOpResult(val errorId: String, val message: String, val extra: String?)
+    internal val serverOpSeq = AtomicInteger(0)
+    internal val pendingServerOps = ConcurrentHashMap<String, CompletableFuture<ServerOpResult>>()
+    internal data class ServerOpResult(val errorId: String, val message: String, val extra: String?)
 
     /**
      * The token the HTTP transfer endpoints look this session up by. Handed to the tab in every state snapshot,
@@ -232,17 +232,17 @@ class WebSession(
     @Volatile private var rememberedId: String? = remembered?.first
 
     /** Downloaded server avatars, by "uid|flag"; the flag changes whenever the picture does. */
-    private data class CachedAvatar(val bytes: ByteArray, val type: String)
-    private data class AvatarInfo(val uid: String, val avatarName: String, val flag: String)
-    private val avatarCache = object : LinkedHashMap<String, CachedAvatar>(16, 0.75f, true) {}
-    private var avatarCacheBytes = 0L
+    internal data class CachedAvatar(val bytes: ByteArray, val type: String)
+    internal data class AvatarInfo(val uid: String, val avatarName: String, val flag: String)
+    internal val avatarCache = object : LinkedHashMap<String, CachedAvatar>(16, 0.75f, true) {}
+    internal var avatarCacheBytes = 0L
 
     /**
      * A file listing blocks on the TeamSpeak answer, so it cannot run on the connection's thread and it must not
      * wait behind an upload either — hence a pool of its own rather than one thread shared with the bytes. Two is
      * the whole point: a folder opens in the panel while another is still closing.
      */
-    private val listPool = Executors.newFixedThreadPool(2) { r ->
+    internal val listPool = Executors.newFixedThreadPool(2) { r ->
         Thread(r, "web-file-list").apply { isDaemon = true }
     }
 
@@ -271,21 +271,20 @@ class WebSession(
 
     @Volatile internal var client: TsClient? = null
         private set
-    @Volatile private var ft: FileTransfer? = null
+    @Volatile internal var ft: FileTransfer? = null
+        private set
     /** Exact MyTS proof supplied to the current voice connection; prevents stale account callbacks. */
     @Volatile private var voiceIdentityForClient: MyTsVoiceIdentity? = null
 
     /** The downloaded ts3image banner, and its content type; null until it is in (or unless it is an https one). */
     @Volatile internal var banner: ByteArray? = null
-        private set
-    @Volatile private var bannerType = "image/png"
+    @Volatile internal var bannerType = "image/png"
 
     /** 当前横幅的稳定缓存键（横幅地址的哈希）；null 表示还没有可展示的 ts3image 横幅。 */
     @Volatile internal var currentBannerKey: String? = null
-        private set
 
     /** The gfx address the current [banner] belongs to: when the server changes it, the cache goes stale. */
-    @Volatile private var lastBannerUrl: String? = null
+    @Volatile internal var lastBannerUrl: String? = null
 
     /**
      * The last [TsClient] this session made. Kept apart from [client] because a connection that ends by itself
@@ -295,11 +294,11 @@ class WebSession(
     @Volatile internal var phase = Phase.IDLE
         private set
     @Volatile internal var error: String? = null
-        private set
     @Volatile internal var address = ""
         private set
     /** 服务器地址的规范形式：历史按它分档，换大小写或补默认端口都还是同一个服务器（见 [ChatHistory.serverKey]）。 */
-    @Volatile private var serverKey = ""
+    @Volatile internal var serverKey = ""
+        private set
     @Volatile internal var nickname = ""
     @Volatile internal var inputMuted = false
     @Volatile internal var outputMuted = false
@@ -486,13 +485,7 @@ class WebSession(
     fun joinChannel(channelId: Int, password: String = "", recovery: Long? = null) = joinChannelImpl(channelId, password, recovery)
 
     /** A channel (targetmode 2) or a person (1): the same text the app sends. */
-    fun sendMessage(text: String, channelId: Int, clientId: Int) {
-        val c = client ?: return
-        if (text.isBlank()) return
-        val targetMode = if (clientId > 0) 1 else 2
-        val target = if (clientId > 0) clientId else channelId
-        c.sendCommand(Commands.build("sendtextmessage", "targetmode" to targetMode, "target" to target, "msg" to text))
-    }
+    fun sendMessage(text: String, channelId: Int, clientId: Int) = sendMessageImpl(text, channelId, clientId)
 
     /**
      * 一个频道更早的消息。
@@ -501,29 +494,7 @@ class WebSession(
      * [before] 传 0 表示从最新往回取；返回的 [ChannelHistory.Page.more] 告诉页面还能不能继续往上翻。
      * 只给频道消息：私聊按对方身份分档，不放在这里。
      */
-    fun requestHistory(channel: Int, before: Long, limit: Int) {
-        val server = serverKey
-        if (channel <= 0 || server.isEmpty()) return
-        val page = history.page(server, channel, before, limit)
-        sink.text(
-            Json.write(
-                mapOf(
-                    "t" to "history",
-                    "channel" to channel,
-                    "lines" to page.lines.map {
-                        mapOf(
-                            "time" to it.time,
-                            "from" to it.from,
-                            "name" to it.name,
-                            "uid" to it.uid,
-                            "text" to it.text,
-                        )
-                    },
-                    "more" to page.more,
-                )
-            )
-        )
-    }
+    fun requestHistory(channel: Int, before: Long, limit: Int) = requestHistoryImpl(channel, before, limit)
 
     fun rename(name: String) = renameImpl(name)
 
@@ -671,219 +642,40 @@ class WebSession(
     // 页面通过 HTTP 把原始封面字节或 JSON 密码交给网关，网关用当前连接的 FileTransfer / serveredit 落到 TeamSpeak。
     // 密码值只出现在这一条命令里，不写 session.error，也不进日志。
 
-    fun updateServerBanner(bytes: ByteArray, type: Pictures.Type) {
-        if (type == Pictures.Type.SVG) throw ServerSettingError("服务器封面只支持 PNG、JPEG、WebP 或 GIF")
-        if (bytes.isEmpty()) throw ServerSettingError("封面图片为空")
-        if (bytes.size > MAX_SERVER_BANNER_BYTES) throw ServerSettingError("封面图片不能超过 5MB")
-        val c = client
-        if (c == null || c.state != TsClient.State.CONNECTED || phase != Phase.CONNECTED) {
-            throw ServerSettingError("还没有连上服务器")
-        }
-        val transfer = ft ?: throw ServerSettingError("还没有连上服务器")
-        val target = currentBannerTarget(c)
-        val name = serverBannerFileName(type)
-        val path = serverBannerPath(target.folder, name)
-        try {
-            transfer.upload(target.cid, path, bytes, filePassword(target.cid), false)
-        } catch (e: Exception) {
-            throw ServerSettingError(bannerUploadError(e))
-        }
-        val url = serverBannerUrl(name, target)
-        val key = bannerCacheKey(url)
-        // 先填缓存：notifyserverupdated 可能比 serveredit 的应答先到，maybeFetchBanner 会立刻命中，不再重复下载。
-        rememberBanner(key, bytes, type.mime)
-        val result = awaitServerEdit(c, "virtualserver_hostbanner_gfx_url", url)
-        if (result.errorId != "0") {
-            throw ServerSettingError(serverEditErrorMessage(result.errorId, result.message))
-        }
-        c.post {
-            if (client === c) {
-                model.serverVars["virtualserver_hostbanner_gfx_url"] = url
-                banner = bytes
-                bannerType = type.mime
-                currentBannerKey = key
-                lastBannerUrl = url
-                dirty.set(true)
-            }
-        }
-    }
+    fun updateServerBanner(bytes: ByteArray, type: Pictures.Type) = updateServerBannerImpl(bytes, type)
 
-    fun updateServerPassword(password: String) {
-        val c = client
-        if (c == null || c.state != TsClient.State.CONNECTED || phase != Phase.CONNECTED) {
-            throw ServerSettingError("还没有连上服务器")
-        }
-        val hasPassword = password.isNotEmpty()
-        val result = awaitServerEdit(c, "virtualserver_password", password)
-        if (result.errorId != "0") {
-            throw ServerSettingError(serverPasswordErrorMessage(result.errorId))
-        }
-        c.post {
-            if (client === c) {
-                // 只保留“有密码”这个事实，别把密码本身继续留在 serverVars 里。
-                model.serverVars["virtualserver_password"] = if (hasPassword) "1" else ""
-                dirty.set(true)
-            }
-        }
-    }
+    fun updateServerPassword(password: String) = updateServerPasswordImpl(password)
 
-    private fun currentBannerTarget(c: TsClient): ServerBannerTarget {
-        val answer = CompletableFuture<ServerBannerTarget>()
-        try {
-            c.post { answer.complete(serverBannerTarget(model.serverVars["virtualserver_hostbanner_gfx_url"])) }
-        } catch (_: RejectedExecutionException) {
-            throw ServerSettingError("还没有连上服务器")
-        }
-        return try {
-            answer.get(5, TimeUnit.SECONDS)
-        } catch (e: TimeoutException) {
-            throw ServerSettingError("读取服务器设置超时")
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
-            throw ServerSettingError("操作已中断")
-        } catch (e: Exception) {
-            throw ServerSettingError("还没有连上服务器")
-        }
-    }
 
-    private fun awaitServerEdit(c: TsClient, key: String, value: String): ServerOpResult {
-        val rc = "server-set-" + serverOpSeq.incrementAndGet()
-        val future = CompletableFuture<ServerOpResult>()
-        pendingServerOps[rc] = future
-        try {
-            c.sendCommand(Commands.build("serveredit", key to value, "return_code" to rc))
-            return future.get(15, TimeUnit.SECONDS)
-        } catch (e: TimeoutException) {
-            throw ServerSettingError("等待服务器回应超时，请确认是否有权限修改服务器设置")
-        } catch (e: java.util.concurrent.ExecutionException) {
-            throw ServerSettingError(e.cause?.message?.takeIf { it.isNotBlank() } ?: "连接已断开")
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
-            throw ServerSettingError("操作已中断")
-        } catch (e: RejectedExecutionException) {
-            throw ServerSettingError("连接已断开")
-        } finally {
-            pendingServerOps.remove(rc)
-        }
-    }
 
-    private fun failPendingServerOps(message: String) {
-        val pending = pendingServerOps.values.toList()
-        pendingServerOps.clear()
-        for (future in pending) future.completeExceptionally(ServerSettingError(message))
-    }
 
-    private fun bannerUploadError(e: Throwable): String = when ((e as? FileTransfer.Error)?.code) {
-        FileTransfer.NO_PERMISSION -> "没有权限上传服务器封面"
-        FileTransfer.WRONG_PASSWORD -> "频道文件区有密码保护，无法上传服务器封面"
-        FileTransfer.FILE_EXISTS -> "同名封面文件已存在，请重试"
-        else -> fileError(e)
-    }
 
     // ====== Web-only 直播（LiveKit）：网关只签 token、记谁在播，媒体不经过这里 ======
 
     /** 当前标签页所在的房间名（服务器 + 频道）；不在服务器/频道里时为空。 */
-    internal fun liveRoomKey(): String? {
-        if (serverKey.isEmpty()) return null
-        val channel = model.ownChannel?.id ?: return null
-        if (channel <= 0) return null
-        return LiveKit.roomName(serverKey, channel)
-    }
+    internal fun liveRoomKey(): String? = liveRoomKeyImpl()
 
     /** 给同一房间的其他网页写一条事件；线程安全（sink 是 Channel）。 */
-    internal fun liveEmit(json: String) {
-        sink.text(json)
-    }
+    internal fun liveEmit(json: String) = liveEmitImpl(json)
 
     /** 页面要一个进房 token；publish=true 是主播，false 是观众。厂商由 LiveProvider 决定。 */
-    fun liveToken(publish: Boolean): LiveKit.TokenResult {
-        if (!LiveProvider.enabled) {
-            return LiveKit.TokenResult(false, error = "网关没有配置直播厂商", status = 503)
-        }
-        if (phase != Phase.CONNECTED) {
-            return LiveKit.TokenResult(false, error = "还没有连上服务器", status = 409)
-        }
-        val room = liveRoomKey()?.takeIf { it.isNotEmpty() }
-            ?: return LiveKit.TokenResult(false, error = "还没有加入频道", status = 409)
-        val own = model.ownClient
-            ?: return LiveKit.TokenResult(false, error = "还没有加入频道", status = 409)
-        // identity 前缀区分角色：p 是主播、v 是观众，前端按 p<clientId> 只订阅某个人的画面。
-        // 注意：火山 RTC 对 userId 有硬约束——长度 ≤128 字节，且只能含 a-z A-Z 0-9 @ - _ .
-        // 所以这里只用服务端分配的数值 clientId（own.id），不再拼接 TeamSpeak UID（可能含 +/=/ 等非法字符）。
-        val role = if (publish) "p" else "v"
-        val identity = "$role${own.id}"
-        return when (LiveProvider.name) {
-            "livekit" -> LiveKit.TokenResult(
-                ok = true,
-                provider = "livekit",
-                url = LiveKitConfig.url,
-                token = LiveKit.sign(identity, own.nickname, room, publish),
-            )
-            "volcengine" -> LiveKit.TokenResult(
-                ok = true,
-                provider = "volcengine",
-                appId = VolcRtcConfig.appId,
-                room = room,
-                userId = identity,
-                token = VolcRtc.generate(room, identity, 6 * 3600, canPublish = publish),
-            )
-            else -> LiveKit.TokenResult(false, error = "未知的直播厂商", status = 503)
-        }
-    }
+    fun liveToken(publish: Boolean): LiveKit.TokenResult = liveTokenImpl(publish)
 
     /** 主播开始推流：登记并广播给同频道。返回 null 表示成功。 */
-    fun webLiveStart(): String? {
-        if (!LiveProvider.enabled) return "网关没有配置直播厂商"
-        val room = liveRoomKey()?.takeIf { it.isNotEmpty() } ?: return "还没有加入频道"
-        val own = model.ownClient ?: return "还没有加入频道"
-        LiveKit.add(room, LiveKit.Publisher(own.id, own.nickname, own.uid))
-        broadcastLive(room, mapOf("t" to "weblive", "event" to "started", "from" to own.id, "name" to own.nickname))
-        return null
-    }
+    fun webLiveStart(): String? = webLiveStartImpl()
 
     /** 主播停止推流（或切频道/掉线）：撤销登记并广播。 */
-    fun webLiveStop() {
-        val room = liveRoomKey() ?: return
-        val clientId = model.ownClient?.id ?: return
-        val publisher = LiveKit.remove(room, clientId) ?: return
-        broadcastLive(room, mapOf("t" to "weblive", "event" to "stopped", "from" to publisher.clientId))
-    }
+    fun webLiveStop() = webLiveStopImpl()
 
-    private fun broadcastLive(room: String, message: Map<String, Any?>) {
-        val json = Json.write(message)
-        for (session in allSessions) {
-            if (session.liveRoomKey() == room) session.liveEmit(json)
-        }
-    }
 
     /**
      * 把频道 [cid] 里 [path] 这一层的内容推给标签页。立刻返回：列表要等服务器答，所以在 [listPool] 上跑，
      * 结果以一条 `files` 消息回来，形状和 `state` 一样。
      */
-    fun listFiles(cid: Int, path: String) {
-        val f = ft
-        if (f == null) {
-            sink.text(filesMessage(cid, path, emptyList(), "还没连上服务器"))
-            return
-        }
-        try {
-            listPool.execute {
-                val body = try {
-                    filesMessage(cid, path, f.list(cid, path, filePassword(cid)), null)
-                } catch (e: Exception) {
-                    log("$address: file list of $path in $cid failed: ${e.message}")
-                    filesMessage(cid, path, emptyList(), fileError(e))
-                }
-                sink.text(body)
-            }
-        } catch (e: RejectedExecutionException) {
-            // 会话已经关掉了，没人在等这份列表
-        }
-    }
+    fun listFiles(cid: Int, path: String) = listFilesImpl(cid, path)
 
     /** Pin the transfer instance for both directory lookup and download, including a concurrent reconnect. */
-    @Synchronized fun channelDownload(cid: Int, path: String): ChannelDownload? =
-        ft?.let { ChannelDownload(it, cid, path, filePassword(cid)) }
+    @Synchronized fun channelDownload(cid: Int, path: String): ChannelDownload? = channelDownloadImpl(cid, path)
 
     class ChannelDownload internal constructor(
         private val transfer: FileTransfer, private val cid: Int, private val path: String, private val password: String,
@@ -903,132 +695,30 @@ class WebSession(
     }
 
     /** 上传：把 [input] 的 [size] 字节写成频道 [cid] 的 [path]（完整路径）。[overwrite] 为 false 时同名文件会被拒。阻塞。 */
-    fun uploadFile(cid: Int, path: String, input: java.io.InputStream, size: Long, overwrite: Boolean) {
-        val f = ft ?: throw FileTransfer.Error("还没连上服务器")
-        f.upload(cid, path, input, size, filePassword(cid), overwrite)
-    }
+    fun uploadFile(cid: Int, path: String, input: java.io.InputStream, size: Long, overwrite: Boolean) = uploadFileImpl(cid, path, input, size, overwrite)
 
     /** 删除频道 [cid] 的 [path]（文件或整个目录）。阻塞。 */
-    fun deleteFile(cid: Int, path: String) {
-        val f = ft ?: throw FileTransfer.Error("还没连上服务器")
-        f.delete(cid, path, filePassword(cid))
-    }
+    fun deleteFile(cid: Int, path: String) = deleteFileImpl(cid, path)
 
     /** 在频道 [cid] 新建目录 [path]（完整路径；已存在不算错）。阻塞。 */
-    fun createFolder(cid: Int, path: String) {
-        val f = ft ?: throw FileTransfer.Error("还没连上服务器")
-        f.createDirectory(cid, path, filePassword(cid))
-    }
+    fun createFolder(cid: Int, path: String) = createFolderImpl(cid, path)
 
     /** 把频道 [cid] 的 [path] 改名为同目录下的 [newName]，返回新的完整路径。目标已存在时抛 [FileTransfer.FILE_EXISTS]。阻塞。 */
-    fun renameFile(cid: Int, path: String, newName: String): String {
-        val f = ft ?: throw FileTransfer.Error("还没连上服务器")
-        val parent = path.substringBeforeLast('/', "").ifEmpty { "/" }
-        val to = if (parent == "/") "/$newName" else "$parent/$newName"
-        // 服务器会静默覆盖同名目标，所以先查一次，免得一声不响吞掉别人的文件
-        if (f.list(cid, parent, filePassword(cid)).any { it.name == newName }) {
-            throw FileTransfer.Error("同名文件已存在", FileTransfer.FILE_EXISTS)
-        }
-        f.rename(cid, path, to, filePassword(cid))
-        return to
-    }
+    fun renameFile(cid: Int, path: String, newName: String): String = renameFileImpl(cid, path, newName)
 
-    /** 密码频道的文件区要同一个密码，形态是哈希（进入频道时用的是明文，见 [joinChannel]）。 */
-    private fun filePassword(cid: Int): String = channelPasswords[cid].orEmpty()
 
     /**
      * Someone's server avatar, downloaded through the connection's file transfer on channel 0 and remembered here.
      * Null when the person has none, or their avatar file is gone: the tab then falls back to their myTeamSpeak
      * picture or an initial.
      */
-    fun avatar(clientId: Int): Pair<ByteArray, String>? {
-        val info = avatarInfo(clientId) ?: return null
-        val key = "${info.uid}|${info.flag}"
-        synchronized(avatarCache) { avatarCache[key] }?.let { return it.bytes to it.type }
-        val transfer = ft ?: return null
-        for (path in Pictures.avatarFileNames(info.uid, info.avatarName)) {
-            try {
-                val bytes = transfer.download(0, path, Pictures.AVATAR_MAX_BYTES)
-                val type = Pictures.type(bytes) ?: continue
-                rememberAvatar(key, CachedAvatar(bytes, type.mime))
-                return bytes to type.mime
-            } catch (e: Exception) {
-                // Try the next name: the server does not tell which of them it has.
-            }
-        }
-        return null
-    }
+    fun avatar(clientId: Int): Pair<ByteArray, String>? = avatarImpl(clientId)
 
-    /** The model is only safe to read on the connection's own thread, so ask it there and wait a moment. */
-    private fun avatarInfo(clientId: Int): AvatarInfo? {
-        val c = client ?: return null
-        val answer = CompletableFuture<AvatarInfo?>()
-        try {
-            c.post {
-                val person = model.clients[clientId]
-                answer.complete(
-                    if (person == null || person.avatar.isBlank()) null
-                    else AvatarInfo(person.uid, person.avatarName, person.avatar)
-                )
-            }
-        } catch (_: RejectedExecutionException) {
-            return null
-        }
-        return try {
-            answer.get(2, TimeUnit.SECONDS)
-        } catch (e: TimeoutException) {
-            null
-        } catch (e: Exception) {
-            null
-        }
-    }
 
-    private fun rememberAvatar(key: String, avatar: CachedAvatar) {
-        synchronized(avatarCache) {
-            avatarCache[key]?.let { avatarCacheBytes -= it.bytes.size }
-            avatarCache[key] = avatar
-            avatarCacheBytes += avatar.bytes.size
-            val oldest = avatarCache.entries.iterator()
-            while ((avatarCache.size > AVATAR_CACHE_ENTRIES || avatarCacheBytes > AVATAR_CACHE_BYTES) && oldest.hasNext()) {
-                val entry = oldest.next()
-                avatarCacheBytes -= entry.value.bytes.size
-                oldest.remove()
-            }
-        }
-    }
 
     /** 传输失败的原因，说人话。错误码是服务器自己的，见 tsproto 的 [FileTransfer]。 */
-    fun fileError(e: Throwable): String = when ((e as? FileTransfer.Error)?.code) {
-        FileTransfer.WRONG_PASSWORD -> "这个频道的文件需要频道密码"
-        FileTransfer.NO_PERMISSION -> {
-            // 服务器的原话里带着卡在哪一项（"insufficient client permissions (failed on i_…)"），
-            // 那一项正是服务器管理员要改的东西，别把它吞掉
-            val failedOn = e.message?.substringAfter("failed on ", "")?.trim(' ', '(', ')')?.takeIf { it.isNotEmpty() }
-            if (failedOn != null) "没有权限操作这个频道的文件（服务器卡在 $failedOn）"
-            else "没有权限操作这个频道的文件"
-        }
-        FileTransfer.FILE_EXISTS -> "同名文件已存在"
-        FileTransfer.FILE_NOT_FOUND, FileTransfer.INVALID_PATH -> "文件不存在"
-        else -> when (e) {
-            is java.net.SocketTimeoutException -> "传输超时"
-            is java.net.ConnectException -> "连不上服务器的文件端口（通常是 30033）"
-            is java.io.IOException -> "传输中断：${e.message ?: "连接断了"}"
-            else -> e.message?.takeIf { it.isNotBlank() } ?: "文件传输失败"
-        }
-    }
+    fun fileError(e: Throwable): String = fileErrorImpl(e)
 
-    private fun filesMessage(cid: Int, path: String, entries: List<FileTransfer.Entry>, error: String?): String =
-        Json.write(
-            linkedMapOf(
-                "t" to "files",
-                "cid" to cid,
-                "path" to path,
-                "error" to error,
-                "entries" to entries.map {
-                    linkedMapOf("name" to it.name, "folder" to it.folder, "size" to it.size, "time" to it.time)
-                },
-            )
-        )
 
     fun close() {
         closed = true
@@ -1367,74 +1057,14 @@ class WebSession(
 
 
 
-    /** 服务器换了横幅地址（或刚连上）：https 的直接给浏览器，ts3image 的走共享缓存，缓存缺失才后台拉字节。 */
-    private fun maybeFetchBanner() {
-        val url = model.serverVars["virtualserver_hostbanner_gfx_url"]?.trim().orEmpty()
-        if (url.isEmpty() || url == lastBannerUrl) return
-        lastBannerUrl = url
-        val f = ft ?: return
-        if (url.startsWith("https://", ignoreCase = true)) {
-            banner = null
-            currentBannerKey = null
-            dirty.set(true)
-            return
-        }
-        val pic = Pictures.channelPicture(url) ?: return
-        val key = bannerCacheKey(url)
-        // 其它标签页 / 上一次刷新已经下过同一张横幅：直接复用，省掉这次传输，也能立刻给浏览器地址。
-        cachedBanner(key)?.let { (bytes, type) ->
-            banner = bytes
-            bannerType = type
-            currentBannerKey = key
-            dirty.set(true)
-            log("$address: banner cache hit (key=$key, ${bytes.size} bytes)")
-            return
-        }
-        banner = null
-        currentBannerKey = null
-        Thread {
-            try {
-                val bytes = f.download(pic.cid, pic.path, MAX_BANNER_BYTES)
-                val type = bannerContentType(pic.name)
-                rememberBanner(key, bytes, type)
-                banner = bytes
-                bannerType = type
-                currentBannerKey = key
-                dirty.set(true)
-                log("$address: banner ${bytes.size} bytes (key=$key)")
-            } catch (e: Exception) {
-                log("$address: banner download failed: ${e.message}")
-            }
-        }.apply { isDaemon = true; name = "web-banner" }.start()
-    }
 
-    private fun bannerContentType(name: String): String = when {
-        name.endsWith(".png", true) -> "image/png"
-        name.endsWith(".gif", true) -> "image/gif"
-        name.endsWith(".webp", true) -> "image/webp"
-        name.endsWith(".svg", true) -> "image/svg+xml"
-        else -> "image/jpeg"
-    }
 
     /**
      * 频道 / 身份组 / 服务器的图标文件：id 对应的 /icon_<id> 在服务器自己的文件区（channel 0），
      * 和头像走同一条文件传输。id 在 1..999 是 TeamSpeak 内置图标、没有文件，前端自己画。
      * 服务器没开文件传输或没有这个图标时返回 null，前端退回默认图标。
      */
-    fun icon(id: Long): Pair<ByteArray, String>? {
-        val path = Pictures.iconFileName(id) ?: return null
-        val key = "icon:$path"
-        synchronized(avatarCache) { avatarCache[key] }?.let { return it.bytes to it.type }
-        val transfer = ft ?: return null
-        val bytes = try {
-            transfer.download(0, path, Pictures.ICON_MAX_BYTES)
-        } catch (e: Exception) {
-            return null
-        }
-        val type = Pictures.type(bytes, svgAllowed = true) ?: return null
-        rememberAvatar(key, CachedAvatar(bytes, type.mime))
-        return bytes to type.mime
-    }
+    fun icon(id: Long): Pair<ByteArray, String>? = iconImpl(id)
 
 
 
