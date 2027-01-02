@@ -1,6 +1,7 @@
 package web
 
-import web.security.*
+import web.security.Limits
+import web.session.*
 
 import tsproto.ChannelEdits
 import tsproto.Command
@@ -39,7 +40,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * of the model happens there too (see [push]).
  */
 class WebSession(
-    private val sink: Sink,
+    internal val sink: Sink,
     /** 频道聊天的历史；网关里的同一份，按服务器地址分档（见 [ChannelHistory]）。 */
     private val history: ChannelHistory,
     /**
@@ -171,7 +172,7 @@ class WebSession(
         fun byAvatar(id: String): WebSession? = avatars[id]
     }
 
-    private val model = ServerModel()
+    internal val model = ServerModel()
     /** Channels whose description we've already asked for (the plain channellist doesn't carry it). */
     private val descRequested = HashSet<Int>()
 
@@ -181,19 +182,19 @@ class WebSession(
     private val pushTimer = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "web-push").apply { isDaemon = true }
     }
-    private val dirty = AtomicBoolean(false)
+    internal val dirty = AtomicBoolean(false)
 
     /** 频道管理操作的应答跟踪：一批命令共用一个 return_code，全部成功或出现错误时回页面一条 chanOp。 */
-    private val opSeq = AtomicInteger(0)
-    private val pendingOps = ConcurrentHashMap<String, OpState>()
+    internal val opSeq = AtomicInteger(0)
+    internal val pendingOps = ConcurrentHashMap<String, OpState>()
 
     /**
      * 新建频道时选了头像的那批操作：频道图标是权限 `i_icon_id`，得等 `channelcreate` 应答带回新频道的 `cid`
      * 后，再补一条 `channeladdperm`。这里按 return_code 记下待设的图标 id，见 [handleOpResult]。
      */
-    private val pendingCreateIcons = ConcurrentHashMap<String, Long>()
+    internal val pendingCreateIcons = ConcurrentHashMap<String, Long>()
 
-    private class OpState(val label: String, var remaining: Int, var failed: Boolean = false)
+    internal class OpState(val label: String, var remaining: Int, var failed: Boolean = false)
 
     /** 服务器设置命令（serveredit）的应答跟踪；与频道管理、文件传输的 return_code 分开。 */
     private val serverOpSeq = AtomicInteger(0)
@@ -204,10 +205,10 @@ class WebSession(
      * The token the HTTP transfer endpoints look this session up by. Handed to the tab in every state snapshot,
      * meaningless to anyone else: it names a session, not a server, and dies with the tab.
      */
-    private val fileId = UUID.randomUUID().toString().replace("-", "")
+    internal val fileId = UUID.randomUUID().toString().replace("-", "")
 
     /** The token in avatar addresses; see [avatars]. */
-    private val avatarId = UUID.randomUUID().toString().replace("-", "")
+    internal val avatarId = UUID.randomUUID().toString().replace("-", "")
 
     /** The tab's myTeamSpeak account: independent of [client], so it survives leaving a server. */
     private val account = AccountSession(
@@ -249,7 +250,7 @@ class WebSession(
      * Channel passwords, by channel id, hashed the way joining hashes them (the tab only ever sends the plain
      * one). A password channel's files are behind that same password, and the hash is what the commands take.
      */
-    private val channelPasswords = ConcurrentHashMap<Int, String>()
+    internal val channelPasswords = ConcurrentHashMap<Int, String>()
 
     /**
      * The password of the channel we were dropped into on connecting. It cannot go into [channelPasswords] yet —
@@ -268,17 +269,20 @@ class WebSession(
         log = { log("$address: $it") },
     )
 
-    @Volatile private var client: TsClient? = null
+    @Volatile internal var client: TsClient? = null
+        private set
     @Volatile private var ft: FileTransfer? = null
     /** Exact MyTS proof supplied to the current voice connection; prevents stale account callbacks. */
     @Volatile private var voiceIdentityForClient: MyTsVoiceIdentity? = null
 
     /** The downloaded ts3image banner, and its content type; null until it is in (or unless it is an https one). */
-    @Volatile private var banner: ByteArray? = null
+    @Volatile internal var banner: ByteArray? = null
+        private set
     @Volatile private var bannerType = "image/png"
 
     /** 当前横幅的稳定缓存键（横幅地址的哈希）；null 表示还没有可展示的 ts3image 横幅。 */
-    @Volatile private var currentBannerKey: String? = null
+    @Volatile internal var currentBannerKey: String? = null
+        private set
 
     /** The gfx address the current [banner] belongs to: when the server changes it, the cache goes stale. */
     @Volatile private var lastBannerUrl: String? = null
@@ -288,14 +292,17 @@ class WebSession(
      * (a kick, the network going away) clears that field, and its thread still has to be let go.
      */
     @Volatile private var owned: TsClient? = null
-    @Volatile private var phase = Phase.IDLE
-    @Volatile private var error: String? = null
-    @Volatile private var address = ""
+    @Volatile internal var phase = Phase.IDLE
+        private set
+    @Volatile internal var error: String? = null
+        private set
+    @Volatile internal var address = ""
+        private set
     /** 服务器地址的规范形式：历史按它分档，换大小写或补默认端口都还是同一个服务器（见 [ChatHistory.serverKey]）。 */
     @Volatile private var serverKey = ""
-    @Volatile private var nickname = ""
-    @Volatile private var inputMuted = false
-    @Volatile private var outputMuted = false
+    @Volatile internal var nickname = ""
+    @Volatile internal var inputMuted = false
+    @Volatile internal var outputMuted = false
     @Volatile private var closed = false
 
     init {
@@ -307,10 +314,14 @@ class WebSession(
 
     // ====== What the tab asks for ======
 
-    private var attempt: Long? = null
-    private var voiceUid: String? = null
-    private var disconnect: Map<String, Any?>? = null
-    private var joinError: String? = null
+    internal var attempt: Long? = null
+        private set
+    internal var voiceUid: String? = null
+        private set
+    internal var disconnect: Map<String, Any?>? = null
+        private set
+    internal var joinError: String? = null
+        private set
 
     @Synchronized
     fun connect(host: String, port: Int, nickname: String, password: String, identityText: String?, channel: String = "", channelPassword: String = "", guest: Boolean = false, cloudIdentityId: String? = null, recovery: Long? = null, expectedUid: String? = null) {
@@ -472,21 +483,7 @@ class WebSession(
         dirty.set(true)
     }
 
-    fun joinChannel(channelId: Int, password: String = "", recovery: Long? = null) {
-        if (recovery != null && recovery != attempt) return
-        // 切频道等于离开这个房间：先把自己的网页直播停掉，免得别人还看到「直播中」。
-        webLiveStop()
-        val c = client ?: return
-        val own = model.ownClientId
-        if (own == 0) return
-        // 频道密码不只用来进去：这个频道的文件区也要它，所以记下哈希，之后传文件时带上
-        val hash = password.takeIf { it.isNotEmpty() }?.let { Crypto.hashPassword(it) }
-        if (hash != null) channelPasswords[channelId] = hash
-        c.sendCommand(
-            Commands.build("clientmove", "clid" to own, "cid" to channelId, "cpw" to hash,
-                "return_code" to recovery?.let { "recover-$it" })
-        )
-    }
+    fun joinChannel(channelId: Int, password: String = "", recovery: Long? = null) = joinChannelImpl(channelId, password, recovery)
 
     /** A channel (targetmode 2) or a person (1): the same text the app sends. */
     fun sendMessage(text: String, channelId: Int, clientId: Int) {
@@ -528,12 +525,7 @@ class WebSession(
         )
     }
 
-    fun rename(name: String) {
-        val c = client ?: return
-        if (name.isBlank()) return
-        nickname = name
-        c.sendCommand(Commands.build("clientupdate", "client_nickname" to name))
-    }
+    fun rename(name: String) = renameImpl(name)
 
     /** 页面打开「服务器事件」面板时，补一份本会话已经看到的事件（实时事件另外单独推送）。 */
     fun requestServerEvents() {
@@ -575,51 +567,23 @@ class WebSession(
      * 只把服务器愿意公开的字段回给前端。
      * 用 return_code=person-<clid> 认这一条应答；服务器拒绝时不会带这个 return_code，前端就只看本地快照。
      */
-    fun personDetails(clid: Int) {
-        val c = client ?: return
-        c.sendCommand(Commands.build("clientinfo", "clid" to clid, "return_code" to "person-$clid"))
-    }
+    fun personDetails(clid: Int) = personDetailsImpl(clid)
 
     /**
      * 戳一戳：给某个在线成员发一条 clientpoke。不要求自定义文案（[text] 为空时用一句默认的「戳了你一下」）。
      * 成功/失败按频道管理的同一套 op 回执（chanOp）回到页面，前端弹「戳一戳成功 / 失败：原因」。
      */
-    fun poke(clid: Int, text: String = "") {
-        val c = client ?: return
-        if (clid <= 0) return
-        val id = "poke-" + opSeq.incrementAndGet()
-        pendingOps[id] = OpState("戳一戳", 1)
-        c.sendCommand(
-            Commands.build("clientpoke", "clid" to clid, "msg" to text.ifBlank { "戳了你一下" }, "return_code" to id)
-        )
-    }
+    fun poke(clid: Int, text: String = "") = pokeImpl(clid, text)
 
-    fun setInputMuted(muted: Boolean) {
-        inputMuted = muted
-        syncMutes()
-        dirty.set(true)
-    }
+    fun setInputMuted(muted: Boolean) = setInputMutedImpl(muted)
 
-    fun setOutputMuted(muted: Boolean) {
-        outputMuted = muted
-        syncMutes()
-        dirty.set(true)
-    }
+    fun setOutputMuted(muted: Boolean) = setOutputMutedImpl(muted)
 
     /**
      * 设置 / 取消暂离（含离开留言）。服务器确认后会用 notifyclientupdated 把 client_away
      * 推回来，模型更新后随快照带到前端；前端不本地记状态，一切以服务器为准。
      */
-    fun setAway(away: Boolean, message: String) {
-        val c = client ?: return
-        c.post {
-            if (c.state != TsClient.State.CONNECTED) return@post
-            c.sendCommand(
-                Commands.build("clientupdate", "client_away" to away, "client_away_message" to message)
-            )
-        }
-        dirty.set(true)
-    }
+    fun setAway(away: Boolean, message: String) = setAwayImpl(away, message)
 
     // ====== 频道管理：建 / 删 / 改 / 踢 / 封（权限由服务器判定，失败以中文回到页面） ======
 
@@ -635,33 +599,7 @@ class WebSession(
         parent: Int,
         after: Int,
         iconId: Long?,
-    ) {
-        val c = client ?: return
-        if (name.isBlank()) return
-        val s = ChannelEdits.Settings(
-            name = name,
-            description = description,
-            kind = kindOf(kind, ChannelEdits.Kind.PERMANENT),
-            password = password,
-            newPassword = newPassword,
-            codec = codec,
-            quality = quality,
-            maxClients = maxClients,
-            parent = parent,
-            after = after,
-            iconId = iconId ?: 0,
-        )
-        val create = ChannelEdits.create(s)
-        if (iconId == null || iconId <= 0) {
-            sendOp(c, "创建频道", listOf(create))
-            return
-        }
-        // 图标是频道权限 `i_icon_id`：先建频道，等应答带回服务器分配的新 cid，再补 channeladdperm。
-        val id = "chop-" + opSeq.incrementAndGet()
-        pendingOps[id] = OpState("创建频道", 1)
-        pendingCreateIcons[id] = iconId
-        c.sendCommand(Commands.build(create.name, *(create.params + ("return_code" to id)).toTypedArray()))
-    }
+    ) = createChannelImpl(name, description, kind, password, newPassword, codec, quality, maxClients, parent, after, iconId)
 
     fun editChannel(
         cid: Int,
@@ -676,122 +614,17 @@ class WebSession(
         parent: Int?,
         after: Int?,
         iconId: Long?,
-    ) {
-        val c = client ?: return
-        // 读 model 必须在连接自己的线程上（ServerModel 不是线程安全的）
-        c.post {
-            val ch = model.channels[cid] ?: return@post
-            val cur = ChannelEdits.settingsOf(ch)
-            val s = cur.copy(
-                name = name ?: cur.name,
-                description = description ?: cur.description,
-                kind = if (kind != null) kindOf(kind, cur.kind) else cur.kind,
-                password = password ?: cur.password,
-                newPassword = newPassword ?: "",
-                codec = codec ?: cur.codec,
-                quality = quality ?: cur.quality,
-                maxClients = maxClients ?: cur.maxClients,
-                parent = parent ?: cur.parent,
-                after = after ?: cur.after,
-                iconId = iconId ?: cur.iconId,
-            )
-            val edits = ChannelEdits.edit(ch, s).toMutableList()
-            // edit() 只在换父级时才带 order；同一父级下的排序要单独发一次 channel_order。
-            if (s.parent == ch.parent && s.after != cur.after) edits += ChannelEdits.reorder(ch, s.after)
-            sendOp(c, "修改频道", edits)
-        }
-    }
+    ) = editChannelImpl(cid, name, description, kind, password, newPassword, codec, quality, maxClients, parent, after, iconId)
 
-    fun deleteChannel(cid: Int) {
-        val c = client ?: return
-        c.post {
-            val ch = model.channels[cid] ?: return@post
-            sendOp(c, "删除频道", listOf(ChannelEdits.delete(ch)))
-        }
-    }
+    fun deleteChannel(cid: Int) = deleteChannelImpl(cid)
 
-    fun kickClient(clid: Int, fromChannel: Boolean, reason: String) {
-        val c = client ?: return
-        if (clid <= 0) return
-        sendOp(
-            c,
-            "踢出成员",
-            listOf(
-                ChannelEdits.Edit(
-                    "clientkick",
-                    listOf(
-                        "clid" to clid,
-                        "reasonid" to if (fromChannel) 4 else 5,
-                        "reasonmsg" to reason.trim().ifEmpty { null },
-                    ),
-                )
-            ),
-        )
-    }
+    fun kickClient(clid: Int, fromChannel: Boolean, reason: String) = kickClientImpl(clid, fromChannel, reason)
 
-    fun banClient(clid: Int, seconds: Int, reason: String) {
-        val c = client ?: return
-        if (clid <= 0) return
-        sendOp(
-            c,
-            "封禁成员",
-            listOf(
-                ChannelEdits.Edit(
-                    "banclient",
-                    listOf(
-                        "clid" to clid,
-                        "time" to seconds.coerceAtLeast(0),
-                        "banreason" to reason.trim().ifEmpty { null },
-                    ),
-                )
-            ),
-        )
-    }
+    fun banClient(clid: Int, seconds: Int, reason: String) = banClientImpl(clid, seconds, reason)
 
-    private fun kindOf(value: String, fallback: ChannelEdits.Kind): ChannelEdits.Kind = when (value) {
-        "permanent" -> ChannelEdits.Kind.PERMANENT
-        "semi" -> ChannelEdits.Kind.SEMI_PERMANENT
-        "temporary" -> ChannelEdits.Kind.TEMPORARY
-        else -> fallback
-    }
 
-    /** 一批频道管理命令共用一个 return_code：全部成功、或任意一条失败时，回页面一条 chanOp。 */
-    private fun sendOp(c: TsClient, label: String, edits: List<ChannelEdits.Edit>) {
-        if (edits.isEmpty()) return
-        val id = "chop-" + opSeq.incrementAndGet()
-        pendingOps[id] = OpState(label, edits.size)
-        for (e in edits) {
-            c.sendCommand(Commands.build(e.name, *(e.params + ("return_code" to id)).toTypedArray()))
-        }
-    }
 
-    /** 频道管理命令的应答（带 return_code 的 error 帧）。[cid] 是 channelcreate 之类命令应答里带回的新频道 id。 */
-    private fun handleOpResult(returnCode: String, errorId: String?, message: String, extra: String?, cid: Int? = null) {
-        val op = pendingOps[returnCode] ?: return
-        if (errorId == null || errorId == "0") {
-            // 新建频道且带了头像：拿到新 cid 后补一条 channeladdperm，仍用同一个 return_code，等它的应答再收尾。
-            val icon = pendingCreateIcons.remove(returnCode)
-            if (icon != null && icon > 0 && cid != null && cid > 0 && !op.failed) {
-                val e = ChannelEdits.iconPerm(cid, icon)
-                client?.sendCommand(Commands.build(e.name, *(e.params + ("return_code" to returnCode)).toTypedArray()))
-                return
-            }
-            op.remaining -= 1
-            if (op.remaining <= 0 && !op.failed) {
-                pendingOps.remove(returnCode)
-                pushOp(returnCode, op.label, true, null)
-            }
-        } else {
-            op.failed = true
-            pendingOps.remove(returnCode)
-            pendingCreateIcons.remove(returnCode)
-            pushOp(returnCode, op.label, false, errorText(errorId, message, extra))
-        }
-    }
 
-    private fun pushOp(id: String, label: String, ok: Boolean, err: String?) {
-        sink.text(Json.write(mapOf("t" to "chanOp", "id" to id, "label" to label, "ok" to ok, "error" to err)))
-    }
 
     /** One Opus frame from the browser's microphone: handed to the server as it is. */
     fun voice(codec: Int, opus: ByteArray) {
@@ -1223,15 +1056,6 @@ class WebSession(
         dirty.set(true)
     }
 
-    private fun syncMutes() {
-        val c = client ?: return
-        c.post {
-            if (c.state != TsClient.State.CONNECTED) return@post
-            c.sendCommand(
-                Commands.build("clientupdate", "client_input_muted" to inputMuted, "client_output_muted" to outputMuted)
-            )
-        }
-    }
 
     // ====== What the server says ======
 
@@ -1498,7 +1322,7 @@ class WebSession(
         owned?.close()
     }
 
-    private fun errorText(id: String, msg: String, extra: String?): String {
+    internal fun errorText(id: String, msg: String, extra: String?): String {
         // 519 的 extra_msg 是「需要的安全等级」这个数字，已在下面用掉，不再当补充说明重复显示。
         val hint = extra?.trim()?.takeIf { it.isNotEmpty() && id != LEVEL_TOO_LOW }
         val base = when (id) {
@@ -1541,69 +1365,7 @@ class WebSession(
         }
     }
 
-    private fun snapshotText(): String = Json.write(
-        linkedMapOf(
-            "t" to "state",
-            "phase" to phase.name.lowercase(),
-            "recovery" to attempt,
-            "voiceUid" to voiceUid,
-            "disconnect" to disconnect,
-            "joinError" to joinError,
-            "error" to error,
-            "address" to address,
-            "nickname" to nickname,
-            "serverName" to model.serverName,
-            "welcome" to model.welcomeMessage,
-            "ownId" to model.ownClientId,
-            "ownChannel" to (model.ownChannel?.id ?: 0),
-            "inputMuted" to inputMuted,
-            "outputMuted" to outputMuted,
-            "away" to (model.clients[model.ownClientId]?.away ?: false),
-            "awayMessage" to (model.clients[model.ownClientId]?.awayMessage ?: ""),
-            "clientCount" to model.clients.values.count { it.type == 0 },
-            "fileToken" to fileId,
-            "avatarToken" to avatarId,
-            // 同频道里正在网页直播的人：新打开的标签页靠它显示「直播中」，不用等广播。
-            "webLive" to (liveRoomKey()?.let { room -> LiveKit.list(room).map { mapOf("from" to it.clientId, "name" to it.name) } } ?: emptyList()),
-            "server" to serverInfo(),
-            "tree" to model.tree().map { node(it) },
-        )
-    )
 
-    /**
-     * The details the server told about itself, for the tab's info panel. Everything comes from the
-     * `virtualserver_*` variables [ServerModel] already collected (initserver / servergetvariables), so a server
-     * that keeps them quiet just leaves the fields out and the panel shows less.
-     */
-    private fun serverInfo(): Map<String, Any?> {
-        val v = model.serverVars
-        val gfx = v["virtualserver_hostbanner_gfx_url"]?.trim().orEmpty()
-        // https 的浏览器自己加载；ts3image 的走共享缓存（按横幅地址的稳定键），还没到就先不给
-        val bytes = banner
-        val key = currentBannerKey
-        val bannerUrl = when {
-            gfx.startsWith("https://", ignoreCase = true) -> gfx
-            // 地址带上内容的版本号：内容不变则地址不变，浏览器与反代才能命中缓存。
-            bytes != null && key != null -> "/server-banner/$key?v=${bytes.contentHashCode().toUInt().toString(16)}"
-            else -> null
-        }
-        return linkedMapOf(
-            "maxClients" to v["virtualserver_maxclients"]?.toIntOrNull(),
-            "clientsOnline" to v["virtualserver_clientsonline"]?.toIntOrNull(),
-            "channelsOnline" to v["virtualserver_channelsonline"]?.toIntOrNull(),
-            "uptime" to v["virtualserver_uptime"]?.toLongOrNull(),
-            "receivedAt" to v["received_at"]?.toLongOrNull(),
-            "createdAt" to v["virtualserver_created"]?.toLongOrNull(),
-            "platform" to v["virtualserver_platform"],
-            "version" to v["virtualserver_version"],
-            // 只暴露“是否需要密码”，实际密码永远不离开网关；拿不到变量就是 null（老服务器可能不提供）。
-            "passwordRequired" to passwordRequiredOf(v),
-            "bannerUrl" to bannerUrl,
-            "bannerLink" to v["virtualserver_hostbanner_url"]?.takeIf { it.startsWith("https://", true) },
-            "hostbuttonUrl" to v["virtualserver_hostbutton_url"]?.takeIf { it.startsWith("http") },
-            "hostbuttonTooltip" to v["virtualserver_hostbutton_tooltip"]?.takeIf { it.isNotBlank() },
-        )
-    }
 
     /** 服务器换了横幅地址（或刚连上）：https 的直接给浏览器，ts3image 的走共享缓存，缓存缺失才后台拉字节。 */
     private fun maybeFetchBanner() {
@@ -1674,70 +1436,6 @@ class WebSession(
         return bytes to type.mime
     }
 
-    private fun node(n: ServerModel.Node): Map<String, Any?> = linkedMapOf(
-        "id" to n.channel.id,
-        "parent" to n.channel.parent,
-        "name" to n.channel.name,
-        "display" to n.channel.displayName,
-        "spacer" to (n.channel.spacer != null),
-        "password" to n.channel.hasPassword,
-        "topic" to n.channel.topic,
-        "codec" to n.channel.codec,
-        "quality" to n.channel.codecQuality,
-        "description" to n.channel.description,
-        "kind" to when {
-            n.channel.permanent -> "permanent"
-            n.channel.semiPermanent -> "semi"
-            else -> "temporary"
-        },
-        "order" to n.channel.order,
-        "iconId" to n.channel.iconId,
-        "neededTalkPower" to n.channel.neededTalkPower,
-        "maxClients" to n.channel.maxClients,
-        "clients" to n.clients.map { client(it) },
-        "children" to n.children.map { node(it) },
-    )
 
-    private fun client(c: ServerModel.Client): Map<String, Any?> = linkedMapOf(
-        "id" to c.id,
-        "nickname" to c.nickname,
-        "uid" to c.uid,
-        "talking" to c.talking,
-        "away" to c.away,
-        "awayMessage" to c.awayMessage,
-        "inputMuted" to c.inputMuted,
-        "outputMuted" to c.outputMuted,
-        "talkPower" to c.talkPower,
-        "isTalker" to c.isTalker,
-        "priority" to c.prioritySpeaker,
-        "streaming" to c.streaming,
-        "avatar" to c.avatar,
-        "avatarName" to c.avatarName,
-        "myTeamSpeakAvatar" to c.myTeamSpeakAvatar,
-        "userTag" to userTagText(c.userTag),
-        "description" to c.description,
-        "country" to c.country,
-        "platform" to c.platform,
-        "version" to c.version,
-        "connectionTime" to c.connectionStart,
-        "channelGroup" to (model.channelGroups[c.channelGroup]?.name ?: ""),
-        "serverGroups" to c.serverGroups.mapNotNull { model.serverGroups[it]?.name },
-        "badges" to model.badges(c),
-    )
 
-    /**
-     * client_user_tag 是官方签名的 JSON（{myts_token, tag, updated}）；网页只展示公开的 tag 文本，
-     * 不把签名令牌带进前端。解析失败或没有 tag 时返回空串。
-     */
-    private fun userTagText(raw: String?): String {
-        val text = raw?.trim().orEmpty()
-        if (text.isEmpty()) return ""
-        return try {
-            val parsed = Json.parse(text)
-            val tag = (parsed as? Map<*, *>)?.get("tag") as? String
-            tag?.trim().orEmpty()
-        } catch (_: Exception) {
-            ""
-        }
-    }
 }
